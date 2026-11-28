@@ -1,0 +1,236 @@
+"""Start the Glade nodes and Gyldan suppliers that serve one project."""
+
+from __future__ import annotations
+
+from concurrent.futures import Future, TimeoutError as FutureTimeout
+from contextlib import ExitStack
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+from gyldan_viewer.discovery import Mount
+
+SURFACE = "gyldan.api"
+COMMAND_SHARE = "ws-gyldan"
+WATCH_SHARE = "ws-gyldan-concepts"
+READY_TIMEOUT = 60
+WINDOWS = sys.platform == "win32"
+EXE = ".exe" if WINDOWS else ""
+# Child processes receive no environment unless it is named here. Windows
+# needs these for sockets, temporary files and its loader.
+WORKER_ENVIRONMENT = ("SYSTEMROOT", "SystemRoot", "WINDIR", "TEMP", "TMP", "PYTHONDONTWRITEBYTECODE", "PYTHONUTF8")
+
+
+class StartupError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Bundle:
+    """Files that ship inside the wheel."""
+
+    root: Path
+
+    @classmethod
+    def installed(cls) -> "Bundle":
+        bundle = cls(Path(__file__).resolve().parent / "_bundle")
+        missing = [path for path in (bundle.node, bundle.supplier, bundle.worker, bundle.app, bundle.web / "index.html")
+                   if not path.is_file()]
+        if missing:
+            raise StartupError("This gyldan-viewer installation is incomplete. Missing: "
+                               + ", ".join(str(path) for path in missing))
+        return bundle
+
+    @property
+    def node(self) -> Path:
+        return self.root / "bin" / f"glade-node{EXE}"
+
+    @property
+    def supplier(self) -> Path:
+        return self.root / "bin" / f"gyldan-glade-api{EXE}"
+
+    @property
+    def worker(self) -> Path:
+        return self.root / "client" / "glade_api.py"
+
+    @property
+    def app(self) -> Path:
+        return self.root / "gyldan-api.glade"
+
+    @property
+    def web(self) -> Path:
+        return self.root / "web"
+
+
+@dataclass(frozen=True)
+class Services:
+    """What the gateway needs to open channels."""
+
+    supplier: Path
+    key_file: Path
+    command_node: str
+    watch_node: str | None
+
+
+class _Child:
+    """A child process that announces readiness on one line of output."""
+
+    def __init__(self, name: str, command: list, log: Path, ready: str, on_stderr: bool, env: dict):
+        self.name = name
+        self._log = log.open("a", encoding="utf-8", errors="replace")
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0
+        pipes = {"stderr": subprocess.PIPE, "stdout": self._log} if on_stderr else {
+            "stdout": subprocess.PIPE, "stderr": self._log}
+        self.process = subprocess.Popen(
+            [str(part) for part in command], stdin=subprocess.DEVNULL, env=env, text=True,
+            encoding="utf-8", errors="replace", creationflags=flags, **pipes,
+        )
+        self._announcement = Future()
+        self._ready = ready
+        self._reader = threading.Thread(
+            target=self._drain, args=(self.process.stderr if on_stderr else self.process.stdout,), daemon=True)
+        self._reader.start()
+
+    def _drain(self, stream):
+        tail = ""
+        for line in stream:
+            self._log.write(line)
+            self._log.flush()
+            if not self._announcement.done() and line.startswith(self._ready):
+                self._announcement.set_result(line[len(self._ready):].strip())
+            tail = line.strip() or tail
+        if not self._announcement.done():
+            self._announcement.set_exception(StartupError(f"{self.name} exited before it was ready: {tail}"))
+
+    def wait_ready(self) -> str:
+        try:
+            return self._announcement.result(timeout=READY_TIMEOUT)
+        except FutureTimeout:
+            raise StartupError(f"{self.name} did not start within {READY_TIMEOUT} seconds") from None
+
+    def stop(self):
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        self._reader.join(timeout=5)
+        self._log.close()
+
+
+def _private_directory(prefix: str) -> Path:
+    path = Path(tempfile.mkdtemp(prefix=prefix))
+    if not WINDOWS:
+        path.chmod(0o700)
+    return path
+
+
+def _private_key(path: Path) -> Path:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(descriptor, "wb") as file:
+        file.write(secrets.token_bytes(32))
+    return path
+
+
+class Runtime:
+    """Owns the run directory and every child process. Use as a context manager."""
+
+    def __init__(self, bundle: Bundle, catalog: Path, mount: Mount, *, actor: str, read_only: bool, watch: bool,
+                 python: str = sys.executable, keep_run_directory: bool = False):
+        self.bundle = bundle
+        self.catalog = catalog
+        self.mount = mount
+        self.actor = actor
+        self.read_only = read_only
+        self.watch = watch
+        self.python = python
+        self.keep = keep_run_directory
+        self.directory: Path | None = None
+        self._stack = ExitStack()
+
+    def __enter__(self) -> Services:
+        try:
+            return self._start()
+        except BaseException:
+            self.close()
+            raise
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        self._stack.close()
+        if self.directory is not None and not self.keep:
+            shutil.rmtree(self.directory, ignore_errors=True)
+
+    def _environment(self) -> dict:
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("GLADE_")}
+        environment.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
+        return environment
+
+    def _child(self, name, command, ready, *, on_stderr=False, env=None) -> _Child:
+        child = _Child(name, command, self.directory / "logs" / f"{name}.log", ready, on_stderr,
+                       env or self._environment())
+        self._stack.callback(child.stop)
+        return child
+
+    def _node(self, name: str, share: str, provider_key: Path) -> str:
+        home = self.directory / name
+        home.mkdir()
+        environment = {**self._environment(), "GLADE_HOME": str(home / "home")}
+        node = self._child(name, [
+            self.bundle.node, "--profile", "local", "--name", "gyldan-viewer",
+            "--app", self.bundle.app,
+            "--local-channel", f"{share}/{SURFACE}", "--local-channel-provider-key-file", provider_key,
+            "0", home / "store",
+        ], "listening ", env=environment)
+        port = node.wait_ready()
+        if not port.isdigit():
+            raise StartupError(f"{name} announced an unexpected port: {port!r}")
+        return f"ws://127.0.0.1:{int(port)}"
+
+    def _worker_command(self) -> list:
+        worker = [self.python, self.bundle.worker, "--catalog", self.catalog.resolve(),
+                  "--database", self.mount.database, "--project", self.mount.project_id,
+                  "--actor", self.actor, "--storage-handle", self.mount.handle_id,
+                  "--handle-label", self.mount.title]
+        for role in self.mount.roles:
+            worker += ["--allow-role", role.id]
+        if self.read_only:
+            worker.append("--read-only")
+        return worker
+
+    def _supplier(self, name: str, mode: str, node: str, share: str, key: Path, provider_key: Path):
+        passed = [argument for variable in WORKER_ENVIRONMENT if variable in self._environment()
+                  for argument in ("--worker-env", variable)]
+        supplier = self._child(name, [
+            self.bundle.supplier, mode, "--node", node, "--key-file", key, "--provider-key-file", provider_key,
+            "--share", share, *passed, "--", *self._worker_command(),
+        ], f"serving {share}/{SURFACE}", on_stderr=True)
+        supplier.wait_ready()
+
+    def _start(self) -> Services:
+        self.directory = _private_directory("gyldan-viewer-")
+        (self.directory / "logs").mkdir()
+        keys = self.directory / "keys"
+        keys.mkdir()
+        channel_key = _private_key(keys / "channel.key")
+        command_provider = _private_key(keys / "command-provider.key")
+
+        command_node = self._node("command-node", COMMAND_SHARE, command_provider)
+        self._supplier("command-supplier", "serve", command_node, COMMAND_SHARE, channel_key, command_provider)
+
+        watch_node = None
+        if self.watch:
+            watch_provider = _private_key(keys / "watch-provider.key")
+            watch_node = self._node("watch-node", WATCH_SHARE, watch_provider)
+            self._supplier("watch-supplier", "serve-watch", watch_node, WATCH_SHARE, channel_key, watch_provider)
+        return Services(self.bundle.supplier, channel_key, command_node, watch_node)

@@ -1,0 +1,14 @@
+{
+  "glade": {
+    "url": "https://github.com/owebeeone/glade.git",
+    "commit": "491dda9645a3ef76b6c1632fbb6bddef926e40a7"
+  },
+  "gyld-gyldan-db": {
+    "url": "git@github.com:owebeeone/gyld-gyldan-db.git",
+    "commit": "20b328cf74a7c8acaa3bac2ac6f0ee398f5d9e11"
+  },
+  "gyld-gyldan-ui": {
+    "url": "git@github.com:owebeeone/gyld-gyldan-ui.git",
+    "commit": "2025b0736cd03aa4d3baedae47146a790a49a76f"
+  }
+}
