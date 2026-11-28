@@ -222,8 +222,8 @@ retired.
 | D2 | Is Glade always required, or only for watches, Assistance and remote peers? | Always required, per the owner's direction on 28 November 2026. This document assumes it. A direct-worker mode, as in today's `serve.mjs`, remains possible later. |
 | D3 | Package name and Glade distribution | `gyldan-viewer`, unused on PyPI on 28 November 2026. Glade is built from a release tag inside the viewer's release, not published as a package, per the owner's direction on 28 November 2026. |
 | D4 | Version scheme | Alpha versions: `gyldan-viewer` `0.0.1aN` and `glade` tags `v0.0.1aN`. `gyldan-viewer` pins a compatible `gyldan` range and one exact Glade tag. |
-| D5 | Public source | Decided by the owner on 28 November 2026. The `gyldan-viewer` repository is public. The wheel ships the built frontend from `gyld-gyldan-ui` and the worker modules from `gyld-gyldan-db` under GPL-3.0-only. Both repositories carry that license and stay private. |
-| D6 | Frontend dependencies | `@owebeeone/glial-runtime` and the `@grythjs/*` packages are not on npm. Either publish them, or fetch them as pinned sources for the build. |
+| D5 | Public source | Decided by the owner on 28 November 2026. The `gyldan-viewer` repository is public. The wheel ships the built frontend from `gyld-gyldan-ui` and the worker modules from `gyld-gyldan-db` under GPL-3.0-only. Both repositories carry that license. `gyld-gyldan-ui` is public; `gyld-gyldan-db` stays private. |
+| D6 | Frontend dependencies | `@owebeeone/glial-runtime` and the `@grythjs/*` packages are not on npm. Either publish them, or fetch them as pinned sources for the build. Their sources, `owebeeone/glial-runtime` and `owebeeone/gryth-ui`, are public, so pinned sources need no deploy keys. |
 
 ## Phased plan
 
