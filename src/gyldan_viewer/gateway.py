@@ -13,6 +13,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
+import os
 from pathlib import Path
 import re
 import secrets
@@ -28,6 +29,7 @@ import uuid
 from gyldan_viewer.commands import (
     is_command, is_desktop_id, is_reply, is_safe_integer, is_text, is_uuid, is_write,
 )
+from gyldan_viewer.runtime import WORKER_ENVIRONMENT, _contain as contain
 
 CONFIG = "/api/gyld/config"
 COMMAND = "/api/gyld/command"
@@ -160,6 +162,9 @@ class Response:
             if self.closed.is_set():
                 return
             self.closed.set()
+            if not self.handler.headers_sent_flag:
+                # Nothing was started, so the caller still owes an error reply.
+                return
             try:
                 self.handler.wfile.write(b"0\r\n\r\n")
                 self.handler.wfile.flush()
@@ -190,8 +195,14 @@ class _Supplier:
             raise HttpError(503, "unavailable", "Restart the viewer to load the current Glade key.")
         self.process = subprocess.Popen(
             [str(config.supplier), mode, "--node", node, "--key-file", str(config.key_file), "--share", share],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={name: os.environ[name] for name in WORKER_ENVIRONMENT if name in os.environ},
         )
+        try:
+            contain(self.process)
+        except OSError:
+            self.process.kill()
+            raise
 
     def kill(self):
         if self.process.poll() is None:

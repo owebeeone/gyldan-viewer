@@ -1,18 +1,13 @@
-"""Build the gyldan-viewer wheel for this platform.
+"""Build the gyldan-viewer wheel for one platform.
 
-The wheel carries two Rust executables (the Glade node and the Gyldan supplier),
-the Gyld worker modules, the built frontend and the Python launcher. Sources
-come from the commits recorded in sources.lock.json, exported with `git
-archive` from local checkouts so uncommitted edits never reach a build.
+    python tools/fetch_sources.py build/sources --for wheel
+    python tools/build_frontend.py build/web
+    python tools/build_wheel.py --sources build/sources --web build/web [--tag py3-none-PLATFORM]
 
-    python tools/build_wheel.py \
-        --source glade=/path/to/glade \
-        --source gyld-gyldan-db=/path/to/gyld-gyldan-db \
-        --source gyld-gyldan-ui=/path/to/gyld-gyldan-ui
-
-`--working-tree NAME` builds that source from its checkout as it stands,
-including uncommitted edits. Such a build is recorded as unpinned in the
-wheel's BUILD.json and is for local testing only.
+The wheel carries two Rust executables (the Glade node and the Gyldan
+supplier), the Gyld worker modules, the built frontend and the Python launcher.
+The sources come from the commits pinned in sources.lock.json. Package metadata
+comes from pyproject.toml, whose version Gearu sets at release.
 """
 
 from __future__ import annotations
@@ -20,7 +15,6 @@ from __future__ import annotations
 import argparse
 import ast
 from email.message import EmailMessage
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -29,15 +23,18 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 import zipfile
 
 from wheel.wheelfile import WheelFile
 
+from _files import remove_tree
+
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = ROOT / "src" / "gyldan_viewer"
-SOURCES = ("glade", "gyld-gyldan-db", "gyld-gyldan-ui")
 EXE = ".exe" if sys.platform == "win32" else ""
 WORKER_ENTRY = "glade_api"
+# The supplier's development manifest reaches Glade through gwz sibling paths.
 GLADE_PATH_PREFIX = "../../../glade-wz/glade/"
 
 
@@ -46,17 +43,8 @@ def run(command, **options):
     subprocess.run([str(part) for part in command], check=True, **options)
 
 
-def git(checkout: Path, *arguments) -> str:
-    return subprocess.run(["git", "-C", str(checkout), *arguments], check=True, text=True,
-                          capture_output=True).stdout.strip()
-
-
-def version() -> str:
-    tree = ast.parse((PACKAGE / "__init__.py").read_text(encoding="utf-8"))
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and node.targets[0].id == "__version__":
-            return node.value.value
-    raise ValueError("gyldan_viewer.__version__ is missing")
+def project() -> dict:
+    return tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
 
 
 def default_tag() -> str:
@@ -66,73 +54,47 @@ def default_tag() -> str:
         return f"py3-none-macosx_{major}_0_{'arm64' if machine == 'arm64' else 'x86_64'}"
     if sys.platform == "win32":
         return "py3-none-win_arm64" if machine in ("arm64", "aarch64") else "py3-none-win_amd64"
-    return f"py3-none-linux_{machine}"
+    return f"py3-none-manylinux_2_34_{'aarch64' if machine in ('arm64', 'aarch64') else 'x86_64'}"
 
 
-def prepare_sources(build: Path, checkouts: dict, working_tree: set) -> tuple[dict, dict]:
-    """Return each source's build directory and its provenance."""
-    lock = json.loads((ROOT / "sources.lock.json").read_text(encoding="utf-8"))
-    exported = build / "sources"
-    shutil.rmtree(exported, ignore_errors=True)
-    directories, provenance = {}, {}
-    for name in SOURCES:
-        checkout = checkouts[name]
-        commit = lock[name]["commit"]
-        if name in working_tree:
-            head = git(checkout, "rev-parse", "HEAD")
-            changes = git(checkout, "status", "--porcelain")
-            diff = subprocess.run(["git", "-C", str(checkout), "diff", "HEAD"], check=True,
-                                  capture_output=True).stdout
-            directories[name] = checkout
-            provenance[name] = {"commit": head, "pinned": False, "uncommitted_changes": bool(changes),
-                                "diff_sha256": hashlib.sha256(diff).hexdigest()}
-            continue
-        try:
-            git(checkout, "cat-file", "-e", f"{commit}^{{commit}}")
-        except subprocess.CalledProcessError:
-            raise SystemExit(f"{checkout} does not contain {name} commit {commit}. Fetch it first.") from None
-        target = exported / name
-        target.mkdir(parents=True)
-        archive = subprocess.run(["git", "-C", str(checkout), "archive", "--format=tar", commit],
-                                 check=True, capture_output=True).stdout
-        subprocess.run(["tar", "-x", "-C", str(target)], input=archive, check=True)
-        directories[name] = target
-        provenance[name] = {"commit": commit, "pinned": True}
-    return directories, provenance
+def check_supplier_lock(supplier: Path, glade_commit: str):
+    """Require the supplier's Cargo.lock to resolve Glade to the pinned commit."""
+    lock = tomllib.loads((supplier / "Cargo.lock").read_text(encoding="utf-8"))
+    for package in lock["package"]:
+        if package["name"] in ("glade-client", "glade-wire"):
+            source = package.get("source", "")
+            if not source.startswith("git+") or not source.endswith("#" + glade_commit):
+                raise SystemExit(f"The supplier's Cargo.lock resolves {package['name']} to {source or 'a path'}, "
+                                 f"not Glade commit {glade_commit}")
 
 
-def link_directory(link: Path, target: Path):
-    if link.exists() or link.is_symlink():
-        return
-    if sys.platform == "win32":
-        run(["cmd", "/c", "mklink", "/J", link, target])
-    else:
-        link.symlink_to(target, target_is_directory=True)
-
-
-def build_binaries(build: Path, sources: dict, bundle: Path):
-    glade = sources["glade"].resolve()
+def build_binaries(build: Path, sources: Path, bundle: Path, glade_commit: str):
+    glade = (sources / "glade").resolve()
     supplier = build / "supplier"
-    shutil.rmtree(supplier, ignore_errors=True)
-    shutil.copytree(sources["gyld-gyldan-db"] / "glade-api", supplier,
+    remove_tree(supplier)
+    shutil.copytree(sources / "gyld-gyldan-db" / "glade-api", supplier,
                     ignore=shutil.ignore_patterns("target", "__pycache__"))
     manifest = supplier / "Cargo.toml"
     text = manifest.read_text(encoding="utf-8")
-    if GLADE_PATH_PREFIX not in text:
-        raise SystemExit("The supplier no longer depends on Glade by relative path. Update build_wheel.py.")
-    manifest.write_text(text.replace(GLADE_PATH_PREFIX, glade.as_posix() + "/"), encoding="utf-8")
+    if GLADE_PATH_PREFIX in text:
+        # A development commit of the supplier: point it at the fetched Glade.
+        manifest.write_text(text.replace(GLADE_PATH_PREFIX, glade.as_posix() + "/"), encoding="utf-8")
+        supplier_locked = []
+    else:
+        check_supplier_lock(supplier, glade_commit)
+        supplier_locked = ["--locked"]
 
-    environment = dict(os.environ)
     node_target, supplier_target = build / "target-node", build / "target-supplier"
     run(["cargo", "build", "--release", "--locked", "--manifest-path", glade / "node" / "Cargo.toml",
-         "--bin", "glade-node", "--target-dir", node_target], env=environment)
-    run(["cargo", "build", "--release", "--locked", "--manifest-path", manifest,
-         "--target-dir", supplier_target], env=environment)
+         "--bin", "glade-node", "--target-dir", node_target])
+    run(["cargo", "build", "--release", *supplier_locked, "--manifest-path", manifest,
+         "--target-dir", supplier_target])
     destination = bundle / "bin"
     destination.mkdir(parents=True)
     shutil.copy2(node_target / "release" / f"glade-node{EXE}", destination)
     shutil.copy2(supplier_target / "release" / f"gyldan-glade-api{EXE}", destination)
     shutil.copy2(supplier / "gyldan-api.glade", bundle / "gyldan-api.glade")
+    return not supplier_locked
 
 
 def worker_modules(client: Path) -> list[Path]:
@@ -156,44 +118,38 @@ def worker_modules(client: Path) -> list[Path]:
     return sorted(client / f"{module}.py" for module in seen)
 
 
-def build_worker(sources: dict, bundle: Path):
+def build_worker(sources: Path, bundle: Path):
     destination = bundle / "client"
     destination.mkdir(parents=True)
-    for module in worker_modules(sources["gyld-gyldan-db"]):
+    for module in worker_modules(sources / "gyld-gyldan-db"):
         shutil.copy2(module, destination)
 
 
-def build_frontend(sources: dict, checkouts: dict, bundle: Path, node_modules: Path | None):
-    ui = sources["gyld-gyldan-ui"]
-    checkout = checkouts["gyld-gyldan-ui"]
-    dependencies = (node_modules or (checkout / "node_modules")).resolve()
-    if not (dependencies / "vite").is_dir():
-        raise SystemExit(f"{dependencies} has no Vite. Run the gyld-gyldan-ui dependency setup first.")
-    link_directory(ui / "node_modules", dependencies)
-    graphviz = checkout / "src" / "graphviz" / "node_modules"
-    if graphviz.is_dir():
-        link_directory(ui / "src" / "graphviz" / "node_modules", graphviz.resolve())
-    run(["node", ui / "node_modules" / "vite" / "bin" / "vite.js", "build", "--configLoader", "native",
-         "--outDir", bundle / "web", "--emptyOutDir"], cwd=ui)
+def metadata(info: dict) -> EmailMessage:
+    message = EmailMessage()
+    message["Metadata-Version"] = "2.4"
+    message["Name"] = info["name"]
+    message["Version"] = info["version"]
+    message["Summary"] = info["description"]
+    for label, url in info.get("urls", {}).items():
+        message["Project-URL"] = f"{label}, {url}"
+    message["Description-Content-Type"] = "text/markdown"
+    message["Requires-Python"] = info["requires-python"]
+    for requirement in info.get("dependencies", []):
+        message["Requires-Dist"] = requirement
+    message["License-Expression"] = info["license"]
+    for name in info.get("license-files", []):
+        message["License-File"] = name
+    message.set_payload((ROOT / info["readme"]).read_bytes())
+    return message
 
 
 def write_wheel(dist: Path, tag: str, bundle: Path, provenance: dict) -> Path:
-    name_version = f"gyldan_viewer-{version()}"
-    info = f"{name_version}.dist-info"
-    metadata = EmailMessage()
-    metadata["Metadata-Version"] = "2.4"
-    metadata["Name"] = "gyldan-viewer"
-    metadata["Version"] = version()
-    metadata["Summary"] = "Open a Gyld project stored in a Gyldan catalog in a web browser"
-    metadata["Description-Content-Type"] = "text/markdown"
-    metadata["Requires-Python"] = ">=3.12"
-    metadata["Requires-Dist"] = "gyldan>=0.0.0a6,<0.0.1"
-    metadata["License-Expression"] = "GPL-3.0-only"
-    metadata["License-File"] = "LICENSE"
-    metadata.set_payload((ROOT / "README.md").read_bytes())
-
+    info = project()
+    name, version = info["name"].replace("-", "_"), info["version"]
+    dist_info = f"{name}-{version}.dist-info"
     dist.mkdir(parents=True, exist_ok=True)
-    result = dist / f"{name_version}-{tag}.whl"
+    result = dist / f"{name}-{version}-{tag}.whl"
     result.unlink(missing_ok=True)
     with WheelFile(result, "w") as wheel:
         for path in sorted(PACKAGE.rglob("*")):
@@ -211,51 +167,46 @@ def write_wheel(dist: Path, tag: str, bundle: Path, provenance: dict) -> Path:
             entry.compress_type = zipfile.ZIP_DEFLATED
             wheel.writestr(entry, path.read_bytes())
         wheel.writestr("gyldan_viewer/_bundle/BUILD.json",
-                       json.dumps({"version": version(), "tag": tag, "sources": provenance}, indent=2) + "\n")
-        wheel.writestr(f"{info}/licenses/LICENSE", (ROOT / "LICENSE").read_bytes())
-        wheel.writestr(f"{info}/METADATA", metadata.as_bytes())
-        wheel.writestr(f"{info}/WHEEL", f"Wheel-Version: 1.0\nGenerator: gyldan-viewer\nRoot-Is-Purelib: false\nTag: {tag}\n")
-        wheel.writestr(f"{info}/entry_points.txt", "[console_scripts]\ngyldan-viewer=gyldan_viewer.cli:main\n")
+                       json.dumps({"version": version, "tag": tag, "sources": provenance}, indent=2) + "\n")
+        for license_file in info.get("license-files", []):
+            wheel.writestr(f"{dist_info}/licenses/{license_file}", (ROOT / license_file).read_bytes())
+        wheel.writestr(f"{dist_info}/METADATA", metadata(info).as_bytes())
+        wheel.writestr(f"{dist_info}/WHEEL",
+                       f"Wheel-Version: 1.0\nGenerator: gyldan-viewer\nRoot-Is-Purelib: false\nTag: {tag}\n")
+        scripts = "".join(f"{script}={target}\n" for script, target in info.get("scripts", {}).items())
+        wheel.writestr(f"{dist_info}/entry_points.txt", f"[console_scripts]\n{scripts}")
     return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--source", action="append", default=[], metavar="NAME=PATH",
-                        help="a local checkout of glade, gyld-gyldan-db or gyld-gyldan-ui")
-    parser.add_argument("--working-tree", action="append", default=[], choices=SOURCES,
-                        help="build this source from its checkout as it stands (unpinned)")
-    parser.add_argument("--node-modules", type=Path,
-                        help="the frontend dependencies (default: the gyld-gyldan-ui checkout's node_modules)")
-    parser.add_argument("--build", type=Path, default=ROOT / "build")
+    parser.add_argument("--sources", type=Path, required=True,
+                        help="the wheel sources fetched by tools/fetch_sources.py --for wheel")
+    parser.add_argument("--web", type=Path, required=True, help="the frontend built by tools/build_frontend.py")
+    parser.add_argument("--build", type=Path, default=ROOT / "build" / "wheel")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     parser.add_argument("--tag", default=default_tag())
     args = parser.parse_args()
-    checkouts = {}
-    for item in args.source:
-        name, _, path = item.partition("=")
-        if name not in SOURCES or not path:
-            parser.error(f"--source must be NAME=PATH with NAME one of {', '.join(SOURCES)}")
-        checkouts[name] = Path(path).expanduser().resolve()
-    missing = [name for name in SOURCES if name not in checkouts]
-    if missing:
-        parser.error("missing --source for " + ", ".join(missing))
     if not re.fullmatch(r"py3-none-[a-z0-9_]+", args.tag):
         parser.error("--tag must look like py3-none-PLATFORM")
+    sources, web = args.sources.resolve(), args.web.resolve()
+    if not (web / "index.html").is_file():
+        parser.error(f"{web} has no index.html. Build the frontend first.")
+    lock = json.loads((ROOT / "sources.lock.json").read_text(encoding="utf-8"))
 
     build = args.build.resolve()
     bundle = build / "bundle"
-    shutil.rmtree(bundle, ignore_errors=True)
+    remove_tree(bundle)
     bundle.mkdir(parents=True)
-    sources, provenance = prepare_sources(build, checkouts, set(args.working_tree))
-    build_binaries(build, sources, bundle)
+    unlocked_supplier = build_binaries(build, sources, bundle, lock["glade"]["commit"])
     build_worker(sources, bundle)
-    build_frontend(sources, checkouts, bundle, args.node_modules)
+    shutil.copytree(web, bundle / "web")
+    provenance = {name: {"commit": source["commit"], **({"tag": source["tag"]} if "tag" in source else {})}
+                  for name, source in lock.items()}
+    if unlocked_supplier:
+        provenance["gyld-gyldan-db"]["supplier_glade"] = "path dependency on the fetched Glade"
     result = write_wheel(args.dist.resolve(), args.tag, bundle, provenance)
     print(f"Built {result}")
-    unpinned = [name for name, record in provenance.items() if not record["pinned"]]
-    if unpinned:
-        print("Warning: built from working trees, not pinned commits: " + ", ".join(unpinned))
 
 
 if __name__ == "__main__":

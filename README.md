@@ -55,21 +55,30 @@ Stopping the viewer stops every process and deletes the run directory.
 
 ## Build
 
-Building needs Rust 1.91 or newer, Node 22.18 or newer and Python 3.12 or
-newer with the `wheel` package. It also needs local checkouts of `glade`,
-`gyld-gyldan-db` and `gyld-gyldan-ui`, with the frontend dependencies set up as
-described in `gyld-gyldan-ui`.
+Building needs Rust 1.91 or newer, Node 22.18 or newer with pnpm, and Python
+3.12 or newer with the `wheel` package. The sources are the commits recorded in
+`sources.lock.json`. `gyld-gyldan-db` is private, so fetching it needs its
+deploy key in `GYLD_SOURCE_KEY`, or a local checkout through `--local`.
 
 ```sh
-python tools/build_wheel.py \
-  --source glade=/path/to/glade \
-  --source gyld-gyldan-db=/path/to/gyld-gyldan-db \
-  --source gyld-gyldan-ui=/path/to/gyld-gyldan-ui
+python tools/build_frontend.py build/web
+python tools/fetch_sources.py build/sources --for wheel \
+  --local gyld-gyldan-db=/path/to/gyld-gyldan-db
+python tools/build_wheel.py --sources build/sources --web build/web
 ```
 
-The build exports the commits recorded in `sources.lock.json`, so uncommitted
-edits in those checkouts are not included. `--working-tree NAME` builds one
-source as it stands instead. Such a wheel records that source as unpinned in
-`gyldan_viewer/_bundle/BUILD.json` and is for local testing only.
+The frontend is the same on every platform. `--local NAME=PATH` exports the
+recorded commit from a local checkout, so uncommitted edits are never included.
+After changing a pinned frontend source, regenerate the frontend lockfile with
+`python tools/build_frontend.py build/web --update-lock`.
 
 Run the tests with `python -m unittest discover -s tests`.
+
+## Release
+
+Releases use [Gearu](https://owebeeone.github.io/gearu/); see `RELEASE.md`.
+Publishing the GitHub Release that Gearu creates starts
+`.github/workflows/publish.yml`. It builds the frontend once, builds and
+smoke-tests a wheel for each platform, and publishes them to PyPI through
+Trusted Publishing. A manual run of the workflow builds and tests without
+publishing.

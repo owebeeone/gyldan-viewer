@@ -124,9 +124,13 @@ def _serve(server: Server):
             stopping.set()
             threading.Thread(target=server.shutdown, daemon=True).start()
 
-    previous = signal.signal(signal.SIGTERM, stop)
+    # SIGBREAK is Windows' Ctrl+Break and console close; by default it ends the
+    # process before the run directory and child processes are cleaned up.
+    names = ("SIGTERM", "SIGBREAK")
+    previous = {name: signal.signal(getattr(signal, name), stop) for name in names if hasattr(signal, name)}
     try:
         server.serve_forever(poll_interval=0.5)
     finally:
-        signal.signal(signal.SIGTERM, previous)
+        for name, handler in previous.items():
+            signal.signal(getattr(signal, name), handler)
         server.server_close()

@@ -1,0 +1,199 @@
+name: Build and publish gyldan-viewer
+
+run-name: gyldan-viewer ${{ github.event.release.tag_name || 'build-only' }}
+
+# Gearu creates the GitHub Release; publishing it starts this workflow. A manual
+# run builds and smoke-tests every wheel without publishing.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: '1.96.0'
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.matrix.outputs.version }}
+      prerelease: ${{ steps.matrix.outputs.prerelease }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - id: matrix
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [[ -n "$RELEASE_TAG" ]]; then
+            python - "$RELEASE_TAG" "$version" <<'EOF'
+          import re, sys
+          tag, version = sys.argv[1], sys.argv[2]
+          match = re.fullmatch(r"v(\d+\.\d+\.\d+)(?:-(alpha|rc)\.(\d+))?", tag)
+          expected = match and match[1] + ({"alpha": "a", "rc": "rc"}[match[2]] + match[3] if match[2] else "")
+          if expected != version:
+              sys.exit(f"Release tag {tag} does not match pyproject version {version}")
+          EOF
+          fi
+          python tools/release_matrix.py "$version"
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22.19.0'
+      - name: Enable pnpm
+        run: corepack enable pnpm
+      - name: Build the frontend from the pinned sources
+        run: python tools/build_frontend.py "$RUNNER_TEMP/web" --build "$RUNNER_TEMP/frontend"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: frontend
+          path: ${{ runner.temp }}/web
+          if-no-files-found: error
+
+  wheels:
+    needs: [plan, frontend]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: ${{ matrix.target }}
+    timeout-minutes: 60
+    env:
+      WHEEL_TAG: ${{ matrix.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set build paths
+        shell: bash
+        run: |
+          printf 'SOURCE_DIR=%s/sources\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'WEB_DIR=%s/web\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf 'DIST_DIR=%s/dist\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: frontend
+          path: ${{ env.WEB_DIR }}
+      - name: Fetch the pinned sources
+        env:
+          GYLD_SOURCE_KEY: ${{ secrets.GYLD_SOURCE_KEY }}
+        shell: bash
+        run: python tools/fetch_sources.py "$SOURCE_DIR" --for wheel
+      - name: Build the Windows or macOS wheel
+        if: ${{ matrix.container == '' }}
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          python -m pip install 'wheel>=0.46,<1'
+          python tools/build_wheel.py --sources "$SOURCE_DIR" --web "$WEB_DIR" --tag "$WHEEL_TAG" \
+            --build "$RUNNER_TEMP/build" --dist "$DIST_DIR"
+      - name: Build the manylinux wheel
+        if: ${{ matrix.container != '' }}
+        env:
+          BUILD_IMAGE: ${{ matrix.container }}
+        shell: bash
+        run: |
+          mkdir -p "$DIST_DIR"
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/release" \
+            --volume "$SOURCE_DIR:/sources:ro" \
+            --volume "$WEB_DIR:/web:ro" \
+            --volume "$DIST_DIR:/dist" \
+            --env RUST_TOOLCHAIN --env WHEEL_TAG \
+            "$BUILD_IMAGE" bash -euc '
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN"
+              . "$HOME/.cargo/env"
+              python=/opt/python/cp312-cp312/bin/python
+              "$python" -m pip install "wheel>=0.46,<1"
+              "$python" /release/tools/build_wheel.py --sources /sources --web /web --tag "$WHEEL_TAG" \
+                --build /tmp/build --dist /dist
+            '
+      - name: Smoke-test the wheel
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          if [[ "$RUNNER_OS" == Windows ]]; then venv_python="$RUNNER_TEMP/venv/Scripts/python"; else venv_python="$RUNNER_TEMP/venv/bin/python"; fi
+          "$venv_python" -m pip install "$DIST_DIR"/*.whl
+          python tools/smoke.py --venv "$RUNNER_TEMP/venv" --db-source "$SOURCE_DIR/gyld-gyldan-db" --work "$RUNNER_TEMP/smoke"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: wheel-${{ matrix.target }}
+          path: ${{ env.DIST_DIR }}/*.whl
+          if-no-files-found: error
+
+  verify:
+    needs: [plan, wheels]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: dist
+      - env:
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+        run: python3 tools/release_matrix.py "$RELEASE_VERSION" --dist dist
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: verified-release
+          path: |
+            dist/*.whl
+            SHA256SUMS
+          if-no-files-found: error
+
+  publish-pypi:
+    needs: verify
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: verified-release
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist
+
+  release-assets:
+    needs: publish-pypi
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: verified-release
+      - name: Attach the wheels to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" dist/*.whl SHA256SUMS

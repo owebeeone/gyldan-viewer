@@ -1,0 +1,18 @@
+[project]
+name = "gyldan-viewer"
+branch = "main"
+remote = "origin"
+tag_prefix = "v"
+github_repo = "owebeeone/gyldan-viewer"
+
+[python]
+manifest = "pyproject.toml"
+version = "static"
+
+[release]
+checks = [
+    ["python", "-m", "unittest", "discover", "-s", "tests"],
+    ["python", "tools/fetch_sources.py", "--help"],
+]
+commit_message = "chore(release): gyldan-viewer {version}"
+github_notes = "gyldan-viewer {tag}. Publishing this release builds the wheels for every platform and publishes them to PyPI."

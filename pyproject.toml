@@ -1,0 +1,19 @@
+# Package metadata for gyldan-viewer. Gearu sets project.version at release.
+# The wheel is built by tools/build_wheel.py, not by a PEP 517 backend, because
+# it carries prebuilt Rust executables and the built frontend.
+
+[project]
+name = "gyldan-viewer"
+version = "0.0.0"
+description = "Open a Gyld project stored in a Gyldan catalog in a web browser"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+dependencies = ["gyldan>=0.0.0a6,<0.0.1"]
+
+[project.scripts]
+gyldan-viewer = "gyldan_viewer.cli:main"
+
+[project.urls]
+Source = "https://github.com/owebeeone/gyldan-viewer"

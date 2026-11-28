@@ -1,0 +1,83 @@
+"""Build the viewer frontend from the pinned sources.
+
+    python tools/build_frontend.py OUT [--build DIR] [--local NAME=PATH ...] [--update-lock]
+
+The frontend is the same on every platform, so a release builds it once and
+hands it to each wheel build. The build workspace in frontend/ lists the pinned
+sources as pnpm workspace packages; its lockfile fixes every other package.
+`--update-lock` regenerates frontend/pnpm-lock.yaml instead of requiring it to
+match, after a change to the pinned sources.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+from _files import remove_tree
+
+ROOT = Path(__file__).resolve().parent.parent
+WINDOWS = sys.platform == "win32"
+
+
+def run(command, cwd):
+    print("+", " ".join(str(part) for part in command), flush=True)
+    subprocess.run([str(part) for part in command], cwd=cwd, check=True, shell=WINDOWS)
+
+
+def link_directory(link: Path, target: Path):
+    if link.exists() or link.is_symlink():
+        return
+    if WINDOWS:
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True,
+                       capture_output=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("out", type=Path, help="where to write the built frontend")
+    parser.add_argument("--build", type=Path, default=ROOT / "build" / "frontend")
+    parser.add_argument("--local", action="append", default=[], metavar="NAME=PATH",
+                        help="export this source from a local checkout instead of fetching it")
+    parser.add_argument("--update-lock", action="store_true",
+                        help="regenerate frontend/pnpm-lock.yaml instead of requiring it to match")
+    args = parser.parse_args()
+
+    workspace = args.build.resolve()
+    remove_tree(workspace)
+    workspace.mkdir(parents=True)
+    for name in ("package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml"):
+        source = ROOT / "frontend" / name
+        if source.exists():
+            shutil.copy2(source, workspace / name)
+    fetch = [sys.executable, ROOT / "tools" / "fetch_sources.py", workspace / "sources", "--for", "frontend"]
+    for item in args.local:
+        fetch += ["--local", item]
+    run(fetch, ROOT)
+
+    if args.update_lock:
+        run(["pnpm", "install", "--lockfile-only", "--ignore-scripts"], workspace)
+        shutil.copy2(workspace / "pnpm-lock.yaml", ROOT / "frontend" / "pnpm-lock.yaml")
+    run(["pnpm", "install", "--frozen-lockfile", "--ignore-scripts"], workspace)
+    # grip-core and grip-react are consumed through their built dist/ output.
+    for package in ("@owebeeone/grip-core", "@owebeeone/grip-react"):
+        run(["pnpm", "--filter", package, "run", "build"], workspace)
+
+    ui = workspace / "sources" / "gyld-gyldan-ui"
+    link_directory(ui / "node_modules", workspace / "node_modules")
+    run(["npm", "ci", "--ignore-scripts", "--prefix", ui / "src" / "graphviz"], workspace)
+    out = args.out.resolve()
+    run(["node", workspace / "node_modules" / "vite" / "bin" / "vite.js", "build", "--configLoader", "native",
+         "--outDir", out, "--emptyOutDir"], ui)
+    if not (out / "index.html").is_file():
+        raise SystemExit(f"The frontend build wrote no index.html to {out}")
+    print(f"Built the frontend in {out}")
+
+
+if __name__ == "__main__":
+    main()

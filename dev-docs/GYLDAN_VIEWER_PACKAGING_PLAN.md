@@ -1,6 +1,12 @@
 # Gyldan viewer packaging: design and phased plan
 
-Status: proposal, 28 November 2026. Nothing in this plan is implemented.
+Status: proposal, 28 November 2026; implemented for the first alpha on
+29 November 2026. The launcher, Python gateway and token access exist. The
+wheel is written by `tools/build_wheel.py` rather than maturin. Releases use
+Gearu and `.github/workflows/publish.yml`, which builds the frontend once from
+pinned public sources and one `py3-none` wheel per platform. Glade is pinned
+to its `v0.0.1-alpha.1` tag. The Gyldan supplier reaches Glade through git
+dependencies on that tag.
 
 ## Goal
 

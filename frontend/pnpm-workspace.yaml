@@ -1,0 +1,25 @@
+# The pinned sources from sources.lock.json, fetched into sources/ by
+# tools/build_frontend.py. gyld-gyldan-ui itself declares no dependencies; its
+# node_modules is linked to this workspace's node_modules.
+packages:
+  - sources/gryth-ui/packages/desktop
+  - sources/gryth-ui/packages/plugin-api
+  - sources/gryth-ui/packages/plugins/settings
+  - sources/gryth-ui/packages/glade
+  - sources/glial-runtime
+  - sources/grip-core
+  - sources/grip-react
+  - sources/glade-decl-ts
+  - sources/glade-chat
+  - sources/glade/client-ts
+
+# grip, glial and glade-decl must each be a singleton, as in gryth-ui's own
+# workspace. The file: dependencies between these repositories point at gwz
+# sibling paths, so they are redirected to the workspace packages here.
+overrides:
+  "@owebeeone/grip-core": "workspace:*"
+  "@owebeeone/grip-react": "workspace:*"
+  "@owebeeone/glial-runtime": "workspace:@owebeeone/glial@*"
+  "@owebeeone/glade-decl": "workspace:*"
+  "@owebeeone/glade-chat": "workspace:*"
+  "@glade/client-ts": "workspace:*"

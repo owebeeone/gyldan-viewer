@@ -1,14 +1,67 @@
 {
   "glade": {
-    "url": "https://github.com/owebeeone/glade.git",
-    "commit": "491dda9645a3ef76b6c1632fbb6bddef926e40a7"
+    "repository": "owebeeone/glade",
+    "commit": "e80b5dd6564039adc95961f281f14cedde503d25",
+    "used_for": [
+      "wheel",
+      "frontend"
+    ]
   },
   "gyld-gyldan-db": {
-    "url": "git@github.com:owebeeone/gyld-gyldan-db.git",
-    "commit": "20b328cf74a7c8acaa3bac2ac6f0ee398f5d9e11"
+    "repository": "owebeeone/gyld-gyldan-db",
+    "commit": "6a7b187840d82b5f509a845c7f448e2175476b8a",
+    "private": true,
+    "used_for": [
+      "wheel"
+    ]
   },
   "gyld-gyldan-ui": {
-    "url": "git@github.com:owebeeone/gyld-gyldan-ui.git",
-    "commit": "2025b0736cd03aa4d3baedae47146a790a49a76f"
+    "repository": "owebeeone/gyld-gyldan-ui",
+    "commit": "746c8f477fd2bfff6144800e5ae6af39f97ec667",
+    "used_for": [
+      "frontend"
+    ]
+  },
+  "gryth-ui": {
+    "repository": "owebeeone/gryth-ui",
+    "commit": "26bbbe41640d504df32ba4896fd5b93dc9e9750c",
+    "used_for": [
+      "frontend"
+    ]
+  },
+  "glial-runtime": {
+    "repository": "owebeeone/glial-runtime",
+    "commit": "9d2faee7aa531f0ec5b46754b8e52b95abdf7ebd",
+    "used_for": [
+      "frontend"
+    ]
+  },
+  "grip-core": {
+    "repository": "owebeeone/grip-core",
+    "commit": "b9d7149a1c3748ad2b4490d9d70ca23ee121268f",
+    "used_for": [
+      "frontend"
+    ]
+  },
+  "grip-react": {
+    "repository": "owebeeone/grip-react",
+    "commit": "2a42485c95a40d81f527db5f246cb5c6d8b579c0",
+    "used_for": [
+      "frontend"
+    ]
+  },
+  "glade-decl-ts": {
+    "repository": "owebeeone/glade-decl-ts",
+    "commit": "15323d2d0d52236054652e9ed476d231f1e90c9c",
+    "used_for": [
+      "frontend"
+    ]
+  },
+  "glade-chat": {
+    "repository": "owebeeone/glade-chat",
+    "commit": "9238d21f6a36597e0e72a2cd8aa9fab9597ad73e",
+    "used_for": [
+      "frontend"
+    ]
   }
 }

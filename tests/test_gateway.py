@@ -58,6 +58,12 @@ class GatewayTest(unittest.TestCase):
         supplier = cls.directory / "fake-supplier"
         supplier.write_text(FAKE_SUPPLIER, encoding="utf-8")
         supplier.chmod(supplier.stat().st_mode | stat.S_IXUSR)
+        if sys.platform == "win32":
+            # Windows cannot run a #! script; run it through a command wrapper.
+            script = supplier.with_suffix(".py")
+            supplier.replace(script)
+            supplier = cls.directory / "fake-supplier.cmd"
+            supplier.write_text(f'@"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
         key = cls.directory / "channel.key"
         key.write_bytes(secrets.token_bytes(32))
         web = cls.directory / "web"

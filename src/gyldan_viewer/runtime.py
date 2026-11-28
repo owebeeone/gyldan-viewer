@@ -78,6 +78,62 @@ class Services:
     watch_node: str | None
 
 
+class _KillOnExitJob:
+    """A Windows job object that kills its processes when this process ends.
+
+    Windows does not stop child processes when their parent exits, and a
+    console close or Ctrl+Break can end the viewer before its cleanup runs.
+    Processes a child starts, such as the supplier's worker, join the job too.
+    """
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_uint64 * 6),
+                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        self._kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        self._handle = self._kernel32.CreateJobObjectW(None, None)
+        if not self._handle:
+            raise OSError(ctypes.get_last_error(), "CreateJobObjectW failed")
+        info = Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not self._kernel32.SetInformationJobObject(self._handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise OSError(ctypes.get_last_error(), "SetInformationJobObject failed")
+
+    def add(self, process: subprocess.Popen):
+        if not self._kernel32.AssignProcessToJobObject(self._handle, int(process._handle)):
+            import ctypes
+            raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject failed")
+
+
+_job = None
+_job_lock = threading.Lock()
+
+
+def _contain(process: subprocess.Popen):
+    """On Windows, make the process end when the viewer does."""
+    global _job
+    if not WINDOWS:
+        return
+    with _job_lock:
+        if _job is None:
+            _job = _KillOnExitJob()
+    _job.add(process)
+
+
 class _Child:
     """A child process that announces readiness on one line of output."""
 
@@ -91,6 +147,11 @@ class _Child:
             [str(part) for part in command], stdin=subprocess.DEVNULL, env=env, text=True,
             encoding="utf-8", errors="replace", creationflags=flags, **pipes,
         )
+        try:
+            _contain(self.process)
+        except OSError:
+            self.process.kill()
+            raise
         self._announcement = Future()
         self._ready = ready
         self._reader = threading.Thread(
