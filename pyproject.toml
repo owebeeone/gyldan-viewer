@@ -4,7 +4,7 @@
 
 [project]
 name = "gyldan-viewer"
-version = "0.0.0"
+version = "0.0.1a1"
 description = "Open a Gyld project stored in a Gyldan catalog in a web browser"
 readme = "README.md"
 requires-python = ">=3.12"
