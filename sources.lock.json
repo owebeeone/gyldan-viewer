@@ -1,7 +1,8 @@
 {
   "glade": {
     "repository": "owebeeone/glade",
-    "commit": "e80b5dd6564039adc95961f281f14cedde503d25",
+    "tag": "v0.0.1-alpha.1",
+    "commit": "8655f7c04e02304ef4252a62039f0a3ecef054ae",
     "used_for": [
       "wheel",
       "frontend"
@@ -9,7 +10,7 @@
   },
   "gyld-gyldan-db": {
     "repository": "owebeeone/gyld-gyldan-db",
-    "commit": "6a7b187840d82b5f509a845c7f448e2175476b8a",
+    "commit": "98fc2a924ab1eae056801917c859b25867b85dc4",
     "private": true,
     "used_for": [
       "wheel"
