@@ -6,6 +6,10 @@ the model, acknowledges it if it did, and waits for the next one. A delivery
 or a give-up is written to stderr with exit code 2, which wakes the agent and
 re-arms the wait at the end of that turn. Exit code 0 means stay quiet: a
 newer wait took over, or a lasting problem was already reported once.
+
+``--session`` takes a session UUID or a session name. Without it, the command
+uses the binding that ``gyld-agent bind`` saved in ``.gyld/agent.json`` in the
+agent's working directory or the nearest directory above it.
 """
 
 from __future__ import annotations
@@ -162,6 +166,72 @@ def _post(args, route: str, body: dict, timeout: float) -> dict:
     return reply["result"]
 
 
+# Sessions and bindings ----------------------------------------------------------------
+
+BINDING = Path(".gyld") / "agent.json"
+
+
+def find_binding(start: Path) -> Path | None:
+    """The nearest ``.gyld/agent.json`` at or above a directory."""
+    start = Path(start).resolve()
+    for directory in (start, *start.parents):
+        if (directory / BINDING).is_file():
+            return directory / BINDING
+    return None
+
+
+def read_binding(path: Path) -> dict:
+    try:
+        binding = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise Refused(0, "bad_binding", f"cannot read {path}: {error}") from None
+    if (not isinstance(binding, dict) or not isinstance(binding.get("session"), str)
+            or not UUID.match(binding["session"]) or not isinstance(binding.get("catalog"), str)):
+        raise Refused(0, "bad_binding", f"{path} is not a gyld-agent binding. Run gyld-agent bind again.")
+    return binding
+
+
+def write_binding(directory: Path, catalog: Path, session: str, name) -> Path:
+    path = Path(directory).resolve() / BINDING
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ignore = path.parent / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("# Agent bindings are personal; never commit them.\n*\n", encoding="utf-8")
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps({"v": 1, "catalog": str(Path(catalog).resolve()), "session": session,
+                                     "name": name}, indent=2) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+    return path
+
+
+def apply_binding(args, cwd) -> str | None:
+    """Fill the catalog and session from the working directory's binding when not given.
+
+    Returns the binding's path, or None when the arguments did not need one.
+    """
+    if args.session is not None and (args.catalog is not None or args.endpoint is not None):
+        return None
+    where = Path(cwd) if cwd else Path.cwd()
+    path = find_binding(where)
+    if path is None:
+        raise Refused(0, "unbound", f"no --session was given and no {BINDING.as_posix()} was found at or above "
+                                    f"{where}. Run gyld-agent bind in the agent's working directory")
+    binding = read_binding(path)
+    if args.catalog is None and args.endpoint is None:
+        args.catalog = Path(binding["catalog"])
+    if args.session is None:
+        args.session = binding["session"].lower()
+    return str(path)
+
+
+def resolve(args, timeout: float = 60) -> dict:
+    """The session's UUID and name, looked up by the viewer when ``--session`` is a name."""
+    if UUID.match(args.session) and args.folder is None:
+        return {"session": args.session.lower(), "name": None}
+    body = {"session": args.session, **({} if args.folder is None else {"folder": args.folder})}
+    return _post(args, "/api/gyld/agent/resolve", body, timeout)
+
+
 def _ack(args, session: str, sequence: int):
     _post(args, "/api/gyld/agent/ack", {"session": session, "sequence": sequence}, 60)
 
@@ -210,11 +280,47 @@ def _hook_input() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _report_once(args, key: str, code: str, text: str) -> int:
+    """Wake with a lasting problem the first time only; stay quiet while it lasts."""
+    state = State(args.state_dir, key)
+    reported = state.data.get("refused")
+    state.data["refused"] = code
+    state.save()
+    return QUIET if reported == code else _wake(text + " It will stay quiet until this is fixed. " + CARRY_ON)
+
+
+def _selector_key(args) -> str:
+    where = str(args.endpoint or Path(args.catalog).resolve())
+    digest = hashlib.sha256(f"{where}\0{args.folder}\0{args.session}".encode("utf-8")).hexdigest()[:20]
+    return f"selector-{digest}"
+
+
 def wait(args) -> int:
     started = time.monotonic()
     deadline = started + args.timeout
     hook = _hook_input()
     transcript = hook.get("transcript_path") if isinstance(hook.get("transcript_path"), str) else None
+    cwd = hook.get("cwd") if isinstance(hook.get("cwd"), str) else None
+    unbound = "unbound-" + hashlib.sha256(str(cwd or Path.cwd()).encode("utf-8")).hexdigest()[:20]
+    try:
+        apply_binding(args, cwd)
+    except Refused as error:
+        return _report_once(args, unbound, error.code, f"gyld-agent cannot wait: {error}.")
+    State(args.state_dir, unbound).path.unlink(missing_ok=True)
+    while True:
+        try:
+            found = resolve(args, max(1.0, min(60.0, deadline - time.monotonic())))
+            break
+        except Unavailable as error:
+            if deadline - time.monotonic() < RETRY + 1:
+                return _wake(f"gyld-agent could not reach Gyld for {round(time.monotonic() - started)} seconds: "
+                             f"{error}. The wait re-arms when this turn ends. " + CARRY_ON)
+            time.sleep(RETRY)
+        except Refused as error:
+            return _report_once(args, _selector_key(args), error.code,
+                                f"gyld-agent cannot find Gyld session {args.session!r}: {error} ({error.code}).")
+    State(args.state_dir, _selector_key(args)).path.unlink(missing_ok=True)
+    args.session = found["session"]
     state = State(args.state_dir, args.session)
     pending = state.data.get("pending")
     reset = args.reset
@@ -298,6 +404,8 @@ def wait(args) -> int:
 
 def ack(args) -> int:
     try:
+        apply_binding(args, None)
+        args.session = resolve(args)["session"]
         _ack(args, args.session, args.sequence)
     except (Unavailable, Refused) as error:
         print(f"gyld-agent: {error}", file=sys.stderr)
@@ -309,9 +417,29 @@ def ack(args) -> int:
     return 0
 
 
+def bind(args) -> int:
+    """Save which session and catalog an agent working in a directory belongs to."""
+    try:
+        found = resolve(args)
+        catalog = args.catalog or Path(_endpoint(args)["catalog"])
+    except (Unavailable, Refused, KeyError, TypeError) as error:
+        print(f"gyld-agent: {error}", file=sys.stderr)
+        return 1
+    path = write_binding(args.dir, catalog, found["session"], found.get("name"))
+    label = f"{found['name']} ({found['session']})" if found.get("name") else found["session"]
+    print(f"Bound {Path(args.dir).resolve()} to Gyld session {label}.\nSaved {path}")
+    return 0
+
+
 def _session(value: str) -> str:
+    if not value.strip() or len(value) > 1024:
+        raise argparse.ArgumentTypeError("must be a session UUID or name")
+    return value.lower() if UUID.match(value) else value
+
+
+def _folder(value: str) -> str:
     if not UUID.match(value):
-        raise argparse.ArgumentTypeError("must be a session UUID")
+        raise argparse.ArgumentTypeError("must be a Gyld folder UUID")
     return value.lower()
 
 
@@ -319,12 +447,21 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="gyld-agent", description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
 
-    def common(command):
+    def common(command, required=False):
         command.add_argument("--catalog", type=Path, help="the catalog the viewer serves")
         command.add_argument("--endpoint", type=Path, help="the viewer's endpoint file, instead of --catalog")
-        command.add_argument("--session", type=_session, required=True, help="the Gyld session UUID")
+        command.add_argument("--session", type=_session, required=required,
+                             help="the Gyld session UUID or name" + (
+                                 "" if required else "; by default the working directory's binding"))
+        command.add_argument("--folder", type=_folder,
+                             help="look the session name up in this Gyld folder instead of the whole project")
         command.add_argument("--state-dir", type=Path, default=endpoint_directory() / "state",
                              help="where to keep what was last offered")
+
+    binding = commands.add_parser("bind", help="make a session the default for agents working in a directory")
+    common(binding, required=True)
+    binding.add_argument("--dir", type=Path, default=Path("."),
+                         help="the agent's working directory (default: the current directory)")
 
     waiting = commands.add_parser("wait", help="wait for the session's next context delivery")
     common(waiting)
@@ -342,8 +479,12 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
-    if (args.catalog is None) == (args.endpoint is None):
-        parser.error("choose --catalog or --endpoint")
+    if args.catalog is not None and args.endpoint is not None:
+        parser.error("choose --catalog or --endpoint, not both")
+    if args.command == "bind":
+        if args.catalog is None and args.endpoint is None:
+            parser.error("bind needs --catalog or --endpoint")
+        return bind(args)
     if args.command == "wait":
         if not 1 <= args.timeout <= MAX_WAIT + 300:
             parser.error(f"--timeout must be 1 to {MAX_WAIT + 300} seconds")

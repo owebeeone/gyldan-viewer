@@ -28,7 +28,8 @@ from gyldan_viewer.runtime import WORKER_ENVIRONMENT, _contain as contain
 
 WAIT = "/api/gyld/agent/wait"
 ACK = "/api/gyld/agent/ack"
-ROUTES = {WAIT, ACK}
+RESOLVE = "/api/gyld/agent/resolve"
+ROUTES = {WAIT, ACK, RESOLVE}
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 MAX_WAIT = 3300
 CALL_TIMEOUT = 120
@@ -241,16 +242,7 @@ class AgentHub:
     # Agent operations ------------------------------------------------------------
 
     def _offer(self, session: str, reset: bool) -> dict:
-        args = {"session": session, **({"reset": True} if reset else {})}
-        while True:
-            reply = self.channel.call({"v": 1, "op": "agent.offer", "args": args})
-            if reply.get("ok") is True:
-                return reply["result"]
-            error = reply.get("error") or {}
-            if error.get("code") != "busy":
-                raise AgentError(409 if error.get("code") == "session_unavailable" else 502,
-                                 str(error.get("code", "unavailable")), str(error.get("message", "")))
-            time.sleep(BUSY_RETRY)
+        return self._call("agent.offer", {"session": session, **({"reset": True} if reset else {})})
 
     def wait(self, session: str, timeout: float, reset: bool) -> dict:
         """Return an offer, or ``timeout``, or ``superseded`` when a newer wait took over."""
@@ -292,16 +284,24 @@ class AgentHub:
                 if self.waiters.get(session) is ticket:
                     del self.waiters[session]
 
-    def ack(self, session: str, sequence: int) -> dict:
+    def _call(self, operation: str, args: dict) -> dict:
         while True:
-            reply = self.channel.call({"v": 1, "op": "agent.ack", "args": {"session": session, "sequence": sequence}})
+            reply = self.channel.call({"v": 1, "op": operation, "args": args})
             if reply.get("ok") is True:
                 return reply["result"]
             error = reply.get("error") or {}
             if error.get("code") != "busy":
-                raise AgentError(409 if error.get("code") == "session_unavailable" else 502,
-                                 str(error.get("code", "unavailable")), str(error.get("message", "")))
+                code = str(error.get("code", "unavailable"))
+                status = {"session_unavailable": 409, "invalid_request": 400}.get(code, 502)
+                raise AgentError(status, code, str(error.get("message", "")))
             time.sleep(BUSY_RETRY)
+
+    def ack(self, session: str, sequence: int) -> dict:
+        return self._call("agent.ack", {"session": session, "sequence": sequence})
+
+    def resolve(self, session: str, folder: str | None) -> dict:
+        """Find a session's UUID from its UUID or its name, in the project or one Gyld folder."""
+        return self._call("agent.resolve", {"session": session, **({} if folder is None else {"folder": folder})})
 
     def close(self):
         with self.changed:
@@ -328,6 +328,15 @@ def parse_ack(body) -> tuple[str, int]:
             or type(body.get("sequence")) is not int or not 0 < body["sequence"] <= 2**53 - 1):
         raise AgentError(400, "invalid_request", "Send a session UUID and a delivery sequence.")
     return body["session"].lower(), body["sequence"]
+
+
+def parse_resolve(body) -> tuple[str, str | None]:
+    if (not isinstance(body, dict) or not {"session"} <= body.keys() <= {"session", "folder"}
+            or not isinstance(body.get("session"), str) or not body["session"].strip()
+            or len(body["session"]) > 1024
+            or ("folder" in body and (not isinstance(body["folder"], str) or not UUID.match(body["folder"])))):
+        raise AgentError(400, "invalid_request", "Send a session name or UUID, and optionally a folder UUID.")
+    return body["session"], body.get("folder")
 
 
 def authorized(token_digest: bytes, header: str | None) -> bool:

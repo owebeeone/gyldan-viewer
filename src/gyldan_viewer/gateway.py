@@ -675,6 +675,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == agents.WAIT:
                 session, timeout, reset = agents.parse_wait(body)
                 result = hub.wait(session, timeout, reset)
+            elif path == agents.RESOLVE:
+                result = hub.resolve(*agents.parse_resolve(body))
             else:
                 session, sequence = agents.parse_ack(body)
                 result = hub.ack(session, sequence)

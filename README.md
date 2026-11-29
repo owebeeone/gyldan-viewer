@@ -52,15 +52,31 @@ at exit. Its name comes from the catalog path, so `gyld-agent` finds it from
 `--catalog`. On Windows it is under `%LOCALAPPDATA%\gyld\agents`, elsewhere
 under `$XDG_STATE_HOME/gyld/agents` or `~/.local/state/gyld/agents`.
 
-`gyld-agent wait --catalog PATH --session UUID` waits for the session's next
-delivery. Run it as a Claude Code `asyncRewake` hook on `Stop`, so the agent
-wakes when its context changes:
+Bind the agent's working directory to its session once:
+
+```sh
+gyld-agent bind --catalog /path/to/catalog --session "Session name" --dir /path/to/checkout
+```
+
+`--session` takes the session's UUID or its name. A name must match exactly
+one session in the project; add `--folder FOLDER_UUID` to look it up among the
+sessions filed in one Gyld folder. `bind` saves the session's UUID and the
+catalog in `.gyld/agent.json` in that directory, with a `.gitignore` that keeps
+the folder out of commits. Bind each checkout or worktree that an agent works
+in, since two agents in one directory would share a session.
+
+`gyld-agent wait` then waits for the session's next delivery. Without
+`--session` it uses the binding at or above the `cwd` in the hook input, so
+the same hook works in every bound directory. Run it as a Claude Code
+`asyncRewake` hook on `Stop`, so the agent wakes when its context changes:
 
 ```json
 {"hooks": {"Stop": [{"hooks": [{"type": "command", "async": true, "asyncRewake": true,
-  "timeout": 600,
-  "command": "gyld-agent wait --catalog /path/to/catalog --session SESSION_UUID --timeout 540"}]}]}}
+  "timeout": 600, "command": "gyld-agent wait --timeout 540"}]}]}}
 ```
+
+`--catalog` and `--session` override the binding, for example
+`gyld-agent wait --catalog /path/to/catalog --session SESSION_UUID`.
 
 The wait exits with code 2 and writes the delivery to stderr, which wakes the
 agent. It also exits with code 2 when it gives up after `--timeout` seconds, so
@@ -73,8 +89,9 @@ then the viewer offers the same delivery again, and after two misses it sends
 the full context. After four misses the wait reports the problem and stops.
 `--no-confirm` acknowledges a delivery as soon as it is printed, for use
 without a transcript. A newer wait for the same session ends the older one
-with exit code 0. A session the viewer cannot serve is reported once, then
-the wait stays quiet. `gyld-agent ack --sequence N` acknowledges a delivery by
+with exit code 0. A session the viewer cannot serve, a name it cannot find,
+and a directory with no binding are each reported once, then the wait stays
+quiet. `gyld-agent ack --sequence N` acknowledges a delivery by
 hand.
 
 Any program that can read the endpoint file can wait on any session in the

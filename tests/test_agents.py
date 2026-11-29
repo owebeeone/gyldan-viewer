@@ -6,7 +6,9 @@ end-to-end path through Glade and a catalog is covered in gyld-gyldan-db.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
+import io
 import json
 from pathlib import Path
 import secrets
@@ -16,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,6 +46,9 @@ if mode == "stream":
                      "delivery": {{"sequence": 7, "mode": "full", "payload": {{}}}}}}}}
         elif command["op"] == "agent.offer" and args["session"] == "{QUIET}":
             reply = {{"v": 1, "ok": True, "result": {{"status": "current", "acknowledged": 3}}}}
+        elif command["op"] == "agent.resolve" and args["session"] in ("Director", "{OFFERING}"):
+            reply = {{"v": 1, "ok": True, "result": {{"session": "{OFFERING}", "name": "Director",
+                     "folder": args.get("folder")}}}}
         elif command["op"] == "agent.ack" and args["session"] != "{UNKNOWN}":
             reply = {{"v": 1, "ok": True, "result": {{"acknowledged": args["sequence"]}}}}
         else:
@@ -124,6 +130,68 @@ class AgentRouteTest(unittest.TestCase):
         thread.join(10)
         self.assertEqual(older["reply"], (200, {"v": 1, "ok": True, "result": {"status": "superseded"}}))
         self.assertEqual(reply["result"], {"status": "timeout"})
+
+    def test_resolve_finds_a_session_by_name(self):
+        status, reply = self.post(agents.RESOLVE, {"session": "Director"})
+        self.assertEqual((status, reply["result"]["session"]), (200, OFFERING))
+        folder = str(uuid.uuid4())
+        self.assertEqual(self.post(agents.RESOLVE, {"session": "Director", "folder": folder})[1]["result"]["folder"],
+                         folder)
+        status, reply = self.post(agents.RESOLVE, {"session": "Nobody"})
+        self.assertEqual((status, reply["error"]["code"]), (409, "session_unavailable"))
+        for body in ({}, {"session": ""}, {"session": "Director", "folder": "x"}, {"session": "D", "other": 1}):
+            self.assertEqual(self.post(agents.RESOLVE, body)[0], 400, body)
+
+    def endpoint(self, directory):
+        path = directory / "endpoint.json"
+        path.write_text(json.dumps({"v": 1, "url": f"http://127.0.0.1:{self.port}", "token": self.token,
+                                    "catalog": str(directory / "catalog")}), encoding="utf-8")
+        return path
+
+    def client(self, argv, hook=None):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        stdin = io.StringIO(json.dumps(hook or {}))
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
+                unittest.mock.patch.object(sys, "stdin", stdin):
+            code = agent_client.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_bind_then_wait_from_a_subdirectory(self):
+        directory = Path(tempfile.mkdtemp(prefix="gyld-agent-bind-"))
+        endpoint, work, state = self.endpoint(directory), directory / "checkout", directory / "state"
+        (work / "src").mkdir(parents=True)
+        code, out, _ = self.client(["bind", "--endpoint", str(endpoint), "--session", "Director",
+                                    "--dir", str(work), "--state-dir", str(state)])
+        self.assertEqual(code, 0)
+        self.assertIn(OFFERING, out)
+        binding = json.loads((work / ".gyld" / "agent.json").read_text(encoding="utf-8"))
+        self.assertEqual((binding["session"], binding["name"]), (OFFERING, "Director"))
+        self.assertEqual(Path(binding["catalog"]), (directory / "catalog").resolve())
+        self.assertEqual((work / ".gyld" / ".gitignore").read_text(encoding="utf-8").splitlines()[-1], "*")
+        code, _, err = self.client(["wait", "--endpoint", str(endpoint), "--state-dir", str(state),
+                                    "--timeout", "10"], hook={"cwd": str(work / "src")})
+        self.assertEqual(code, agent_client.WAKE)
+        self.assertIn(f'session="{OFFERING}"', err)
+        self.assertIn('nonce="abc"', err)
+
+    def test_wait_by_name_and_without_a_binding(self):
+        directory = Path(tempfile.mkdtemp(prefix="gyld-agent-name-"))
+        endpoint, state = self.endpoint(directory), directory / "state"
+        code, _, err = self.client(["wait", "--endpoint", str(endpoint), "--session", "Director",
+                                    "--state-dir", str(state), "--timeout", "10"])
+        self.assertEqual(code, agent_client.WAKE)
+        self.assertIn(f'session="{OFFERING}"', err)
+        argv = ["wait", "--endpoint", str(endpoint), "--session", "Nobody", "--state-dir", str(state),
+                "--timeout", "10"]
+        self.assertEqual(self.client(argv)[0], agent_client.WAKE)
+        self.assertEqual(self.client(argv)[0], agent_client.QUIET)  # reported once
+        lonely = directory / "unbound"
+        lonely.mkdir()
+        argv = ["wait", "--endpoint", str(endpoint), "--state-dir", str(state), "--timeout", "10"]
+        code, _, err = self.client(argv, hook={"cwd": str(lonely)})
+        self.assertEqual(code, agent_client.WAKE)
+        self.assertIn("gyld-agent bind", err)
+        self.assertEqual(self.client(argv, hook={"cwd": str(lonely)})[0], agent_client.QUIET)
 
     def test_ack_and_unknown_session(self):
         self.assertEqual(self.post(agents.ACK, {"session": OFFERING, "sequence": 7})[1]["result"],
