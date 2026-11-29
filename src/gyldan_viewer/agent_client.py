@@ -232,8 +232,8 @@ def resolve(args, timeout: float = 60) -> dict:
     return _post(args, "/api/gyld/agent/resolve", body, timeout)
 
 
-def _ack(args, session: str, sequence: int):
-    _post(args, "/api/gyld/agent/ack", {"session": session, "sequence": sequence}, 60)
+def _ack(args, session: str, sequence: int) -> dict:
+    return _post(args, "/api/gyld/agent/ack", {"session": session, "sequence": sequence}, 60)
 
 
 # Output --------------------------------------------------------------------------------
@@ -447,7 +447,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="gyld-agent", description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
 
-    def common(command, required=False):
+    def common(command, required=False, state=True):
         command.add_argument("--catalog", type=Path, help="the catalog the viewer serves")
         command.add_argument("--endpoint", type=Path, help="the viewer's endpoint file, instead of --catalog")
         command.add_argument("--session", type=_session, required=required,
@@ -455,8 +455,9 @@ def _parser() -> argparse.ArgumentParser:
                                  "" if required else "; by default the working directory's binding"))
         command.add_argument("--folder", type=_folder,
                              help="look the session name up in this Gyld folder instead of the whole project")
-        command.add_argument("--state-dir", type=Path, default=endpoint_directory() / "state",
-                             help="where to keep what was last offered")
+        if state:
+            command.add_argument("--state-dir", type=Path, default=endpoint_directory() / "state",
+                                 help="where to keep what was last offered")
 
     binding = commands.add_parser("bind", help="make a session the default for agents working in a directory")
     common(binding, required=True)
@@ -473,6 +474,13 @@ def _parser() -> argparse.ArgumentParser:
     acknowledging = commands.add_parser("ack", help="acknowledge a delivery by its sequence")
     common(acknowledging)
     acknowledging.add_argument("--sequence", type=int, required=True)
+    codex = commands.add_parser("codex", help="deliver session changes to a Codex App Server thread")
+    common(codex, state=False)
+    codex.add_argument("--cwd", type=Path, default=Path.cwd(), help="the Codex working directory and binding lookup")
+    codex.add_argument("--thread", help="resume this dedicated Codex thread")
+    codex.add_argument("--codex-bin", default="codex", help="the Codex CLI executable")
+    codex.add_argument("--model", help="override the default Codex model")
+    codex.add_argument("--turn-timeout", type=int, default=180, help="maximum seconds to wait for a Codex confirmation")
     return parser
 
 
@@ -489,6 +497,11 @@ def main(argv=None) -> int:
         if not 1 <= args.timeout <= MAX_WAIT + 300:
             parser.error(f"--timeout must be 1 to {MAX_WAIT + 300} seconds")
         return wait(args)
+    if args.command == "codex":
+        if args.turn_timeout < 1:
+            parser.error("--turn-timeout must be positive")
+        from gyldan_viewer.codex_bridge import run
+        return run(args)
     return ack(args)
 
 
