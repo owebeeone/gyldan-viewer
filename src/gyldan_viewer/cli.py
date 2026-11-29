@@ -11,6 +11,7 @@ import sys
 import threading
 
 from gyldan_viewer import __version__
+from gyldan_viewer.agents import Endpoint
 from gyldan_viewer.discovery import DiscoveryError, choose_mount, find_mounts
 from gyldan_viewer.gateway import Gateway, GatewayConfig, Server
 from gyldan_viewer.runtime import Bundle, Runtime, StartupError
@@ -33,6 +34,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--actor", default="gyldan-viewer", help="the actor recorded with saved changes")
     parser.add_argument("--read-only", action="store_true", help="open the project without write access")
     parser.add_argument("--no-watch", action="store_true", help="do not start live Concepts and workspace updates")
+    parser.add_argument("--no-agents", action="store_true", help="do not serve agent context waits")
     parser.add_argument("--log-requests", action="store_true", help="print each API request and its duration")
     parser.add_argument("--keep-run-directory", action="store_true", help="keep logs and keys after exit")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -80,24 +82,30 @@ def main(argv=None) -> int:
         return 1
 
     print(f"Opening {mount.title!r} from {catalog}", flush=True)
+    serve_agents = not args.read_only and not args.no_agents
     runtime = Runtime(bundle, catalog, mount, actor=args.actor, read_only=args.read_only,
-                      watch=not args.no_watch, keep_run_directory=args.keep_run_directory)
+                      watch=not args.no_watch, agents=serve_agents, keep_run_directory=args.keep_run_directory)
     try:
         with runtime as services:
             config = GatewayConfig(
                 supplier=services.supplier, key_file=services.key_file, command_node=services.command_node,
                 watch_node=services.watch_node, label=mount.title,
                 roles=[{"id": role.id, "label": role.label} for role in mount.roles],
-                web=bundle.web, token=token,
+                web=bundle.web, token=token, agent_token=secrets.token_urlsafe(32) if serve_agents else None,
             )
+            gateway = Gateway(config, args.log_requests)
             try:
-                server = Server((args.host, args.port), Gateway(config, args.log_requests))
+                server = Server((args.host, args.port), gateway)
             except OSError as error:
+                gateway.close()
                 print(f"gyldan-viewer: cannot listen on {args.host}:{args.port}: {error}", file=sys.stderr)
                 return 1
             host, port = server.server_address[:2]
             shown = f"[{host}]" if ":" in host else host
             print(f"Gyldan viewer listening at http://{shown}:{port}/", flush=True)
+            local = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+            local = f"[{local}]" if ":" in local else local
+            endpoint = Endpoint(catalog, f"http://{local}:{port}", config.agent_token) if serve_agents else None
             if token is not None and args.token_file is None:
                 print(f"Access token: {token}", flush=True)
             if token is not None:
@@ -105,7 +113,15 @@ def main(argv=None) -> int:
             if args.keep_run_directory:
                 print(f"Logs and keys: {runtime.directory}", flush=True)
             print("Press Ctrl+C to stop.", flush=True)
-            _serve(server)
+            try:
+                if endpoint is None:
+                    _serve(server)
+                else:
+                    with endpoint:
+                        print(f"Agents: {endpoint.path}", flush=True)
+                        _serve(server)
+            finally:
+                gateway.close()
     except StartupError as error:
         print(f"gyldan-viewer: {error}", file=sys.stderr)
         if runtime.directory is not None:

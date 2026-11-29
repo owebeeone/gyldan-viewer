@@ -36,7 +36,49 @@ encrypted, so use it only on a trusted network.
 | `--read-only` | Open the project without write access |
 | `--actor NAME` | The name recorded with saved changes (default `gyldan-viewer`) |
 | `--no-watch` | Skip live Concepts and workspace updates |
+| `--no-agents` | Do not serve agent context waits |
 | `--keep-run-directory` | Keep the run's logs and keys after exit, and print where they are |
+
+## Serve agents
+
+A viewer that can write also serves coding agents. Each agent works in a Gyld
+session, and the viewer sends it the session's lens context whenever a commit
+changes it. The viewer's worker is the project's one writer, so agents and the
+browser share it.
+
+At startup the viewer writes an endpoint file and prints its path after
+`Agents:`. The file holds the address and a new agent token, and is removed
+at exit. Its name comes from the catalog path, so `gyld-agent` finds it from
+`--catalog`. On Windows it is under `%LOCALAPPDATA%\gyld\agents`, elsewhere
+under `$XDG_STATE_HOME/gyld/agents` or `~/.local/state/gyld/agents`.
+
+`gyld-agent wait --catalog PATH --session UUID` waits for the session's next
+delivery. Run it as a Claude Code `asyncRewake` hook on `Stop`, so the agent
+wakes when its context changes:
+
+```json
+{"hooks": {"Stop": [{"hooks": [{"type": "command", "async": true, "asyncRewake": true,
+  "timeout": 600,
+  "command": "gyld-agent wait --catalog /path/to/catalog --session SESSION_UUID --timeout 540"}]}]}}
+```
+
+The wait exits with code 2 and writes the delivery to stderr, which wakes the
+agent. It also exits with code 2 when it gives up after `--timeout` seconds, so
+the wait re-arms when that turn ends. Keep `--timeout` below the hook timeout,
+because a hook that the harness stops cannot re-arm.
+
+Each delivery carries a nonce. The next wait reads the agent's transcript from
+the hook input and acknowledges the delivery only if the model saw it. Until
+then the viewer offers the same delivery again, and after two misses it sends
+the full context. After four misses the wait reports the problem and stops.
+`--no-confirm` acknowledges a delivery as soon as it is printed, for use
+without a transcript. A newer wait for the same session ends the older one
+with exit code 0. A session the viewer cannot serve is reported once, then
+the wait stays quiet. `gyld-agent ack --sequence N` acknowledges a delivery by
+hand.
+
+Any program that can read the endpoint file can wait on any session in the
+project.
 
 ## How it works
 
@@ -49,7 +91,9 @@ viewer:
    loopback port.
 3. Starts a supplier for each node. The supplier runs the Gyld worker, which
    opens the catalog with the installed `gyldan` package.
-4. Serves the frontend and the gateway's API on the chosen address.
+4. Serves the frontend and the gateway's API on the chosen address. The
+   command worker also serves `agent.offer` and `agent.ack`, and the gateway
+   keeps one `agent.watch` open on the watch node to wake waiting agents.
 
 Stopping the viewer stops every process and deletes the run directory.
 

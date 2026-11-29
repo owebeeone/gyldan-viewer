@@ -1,0 +1,186 @@
+"""Check the agent wait and ack routes and the gyld-agent client.
+
+A fake supplier stands in for gyldan-glade-api, as in test_gateway.py. The
+end-to-end path through Glade and a catalog is covered in gyld-gyldan-db.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+from pathlib import Path
+import secrets
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "src"))
+
+from gyldan_viewer import agent_client, agents  # noqa: E402
+from gyldan_viewer.gateway import Gateway, GatewayConfig, Server  # noqa: E402
+
+OFFERING = "11111111-1111-4111-8111-111111111111"
+QUIET = "22222222-2222-4222-8222-222222222222"
+UNKNOWN = "33333333-3333-4333-8333-333333333333"
+
+FAKE_SUPPLIER = f"""
+import json, sys, time
+mode = sys.argv[1]
+if mode == "stream":
+    print("stream ready", file=sys.stderr, flush=True)
+    for line in sys.stdin:
+        frame = json.loads(line)
+        command = frame["command"]
+        args = command["args"]
+        if command["op"] == "agent.offer" and args["session"] == "{OFFERING}":
+            reply = {{"v": 1, "ok": True, "result": {{"status": "offer", "session": args["session"], "sequence": 7,
+                     "nonce": "abc", "repeated": False, "reset": args.get("reset", False),
+                     "delivery": {{"sequence": 7, "mode": "full", "payload": {{}}}}}}}}
+        elif command["op"] == "agent.offer" and args["session"] == "{QUIET}":
+            reply = {{"v": 1, "ok": True, "result": {{"status": "current", "acknowledged": 3}}}}
+        elif command["op"] == "agent.ack" and args["session"] != "{UNKNOWN}":
+            reply = {{"v": 1, "ok": True, "result": {{"acknowledged": args["sequence"]}}}}
+        else:
+            reply = {{"v": 1, "ok": False, "error": {{"code": "session_unavailable", "message": "no such session"}}}}
+        print(json.dumps({{"id": frame["id"], "reply": reply}}), flush=True)
+elif mode == "watch":
+    request = json.loads(sys.stdin.readline())
+    assert request["op"] == "agent.watch"
+    print(json.dumps({{"v": 1, "ok": True, "result": {{"type": "change"}}}}), flush=True)
+    time.sleep(3600)
+"""
+
+
+class AgentRouteTest(unittest.TestCase):
+    token = "agent-" + secrets.token_hex(8)
+
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = Path(tempfile.mkdtemp(prefix="gyldan-agents-test-"))
+        supplier = cls.directory / "fake-supplier.py"
+        supplier.write_text(FAKE_SUPPLIER, encoding="utf-8")
+        if sys.platform == "win32":
+            command = cls.directory / "fake-supplier.cmd"
+            command.write_text(f'@"{sys.executable}" "{supplier}" %*\r\n', encoding="utf-8")
+            supplier = command
+        else:
+            supplier.write_text(f"#!{sys.executable}\n" + FAKE_SUPPLIER, encoding="utf-8")
+            supplier.chmod(supplier.stat().st_mode | stat.S_IXUSR)
+        key = cls.directory / "channel.key"
+        key.write_bytes(secrets.token_bytes(32))
+        web = cls.directory / "web"
+        web.mkdir()
+        (web / "index.html").write_text("<!doctype html>", encoding="utf-8")
+        config = GatewayConfig(
+            supplier=supplier, key_file=key, command_node="ws://127.0.0.1:1", watch_node="ws://127.0.0.1:2",
+            label="Test", roles=[], web=web, agent_token=cls.token,
+        )
+        cls.gateway = Gateway(config)
+        cls.server = Server(("127.0.0.1", 0), cls.gateway)
+        cls.port = cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.gateway.close()
+
+    def post(self, route, body, headers=None, token=True, timeout=30):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        sent = {"Content-Type": "application/json", **(headers or {})}
+        if token:
+            sent.setdefault("Authorization", f"Bearer {self.token}")
+        connection.request("POST", route, body=json.dumps(body), headers=sent)
+        response = connection.getresponse()
+        data = json.loads(response.read())
+        connection.close()
+        return response.status, data
+
+    def test_wait_returns_an_offer(self):
+        status, reply = self.post(agents.WAIT, {"session": OFFERING, "timeout": 5, "reset": True})
+        self.assertEqual(status, 200)
+        self.assertEqual((reply["result"]["status"], reply["result"]["sequence"]), ("offer", 7))
+        self.assertTrue(reply["result"]["reset"])
+
+    def test_wait_times_out_when_nothing_changes(self):
+        started = time.monotonic()
+        status, reply = self.post(agents.WAIT, {"session": QUIET, "timeout": 1.5})
+        self.assertEqual((status, reply["result"]), (200, {"status": "timeout"}))
+        self.assertGreaterEqual(time.monotonic() - started, 1.4)
+
+    def test_newer_wait_supersedes_the_older_one(self):
+        older = {}
+        thread = threading.Thread(target=lambda: older.update(
+            reply=self.post(agents.WAIT, {"session": QUIET, "timeout": 20})))
+        thread.start()
+        time.sleep(1.0)
+        status, reply = self.post(agents.WAIT, {"session": QUIET, "timeout": 1})
+        thread.join(10)
+        self.assertEqual(older["reply"], (200, {"v": 1, "ok": True, "result": {"status": "superseded"}}))
+        self.assertEqual(reply["result"], {"status": "timeout"})
+
+    def test_ack_and_unknown_session(self):
+        self.assertEqual(self.post(agents.ACK, {"session": OFFERING, "sequence": 7})[1]["result"],
+                         {"acknowledged": 7})
+        status, reply = self.post(agents.WAIT, {"session": UNKNOWN, "timeout": 2})
+        self.assertEqual((status, reply["error"]["code"]), (409, "session_unavailable"))
+
+    def test_rejects_browsers_bad_tokens_and_bad_bodies(self):
+        self.assertEqual(self.post(agents.WAIT, {"session": OFFERING}, token=False)[0], 401)
+        self.assertEqual(self.post(agents.WAIT, {"session": OFFERING},
+                                   headers={"Authorization": "Bearer wrong"})[0], 401)
+        self.assertEqual(self.post(agents.WAIT, {"session": OFFERING},
+                                   headers={"Origin": f"http://127.0.0.1:{self.port}"})[0], 403)
+        for body in ({}, {"session": "x"}, {"session": OFFERING, "timeout": 0},
+                     {"session": OFFERING, "timeout": agents.MAX_WAIT + 1}, {"session": OFFERING, "reset": 1},
+                     {"session": OFFERING, "other": 1}):
+            self.assertEqual(self.post(agents.WAIT, body)[0], 400, body)
+        for body in ({"session": OFFERING}, {"session": OFFERING, "sequence": 0},
+                     {"session": OFFERING, "sequence": True}):
+            self.assertEqual(self.post(agents.ACK, body)[0], 400, body)
+
+
+class ClientTest(unittest.TestCase):
+    def test_only_model_visible_entries_confirm_a_delivery(self):
+        nonce = "f00dcafe"
+        directory = Path(tempfile.mkdtemp(prefix="gyld-agent-client-"))
+        transcript = directory / "t.jsonl"
+        invisible = [
+            {"type": "assistant", "message": {"role": "assistant", "content": nonce}},
+            {"type": "queue-operation", "content": nonce},
+            {"type": "attachment", "attachment": {"type": "hook_success", "stdout": nonce}},
+            {"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": nonce}},
+        ]
+        transcript.write_text("".join(json.dumps(entry) + "\n" for entry in invisible), encoding="utf-8")
+        self.assertFalse(agent_client.delivered(str(transcript), nonce))
+        with transcript.open("a", encoding="utf-8") as file:
+            file.write(json.dumps({"type": "user", "promptSource": "system",
+                                   "message": {"role": "user", "content": f"nonce={nonce}"}}) + "\n")
+        self.assertTrue(agent_client.delivered(str(transcript), nonce))
+        self.assertFalse(agent_client.delivered(str(directory / "missing.jsonl"), nonce))
+
+    def test_long_deliveries_are_saved_to_a_file(self):
+        directory = Path(tempfile.mkdtemp(prefix="gyld-agent-client-"))
+        offer = {"session": OFFERING, "sequence": 9, "nonce": "n0nce", "delivery": {
+            "sequence": 9, "mode": "delta", "base_sequence": 4, "payload": {"text": "x" * 20000}}}
+        text = agent_client._render(offer, directory)
+        self.assertLessEqual(len(text), agent_client.TEXT_LIMIT)
+        self.assertIn('nonce="n0nce"', text)
+        saved = directory / "deliveries" / f"{OFFERING}-9.json"
+        self.assertEqual(json.loads(saved.read_text(encoding="utf-8")), offer)
+        self.assertIn(str(saved), text)
+
+    def test_endpoint_path_names_the_catalog(self):
+        first = agents.endpoint_path(Path("some") / "catalog")
+        self.assertEqual(first, agents.endpoint_path(Path("some") / "." / "catalog"))
+        self.assertNotEqual(first, agents.endpoint_path(Path("other")))
+
+
+if __name__ == "__main__":
+    unittest.main()

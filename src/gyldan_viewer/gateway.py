@@ -26,6 +26,7 @@ import time
 from urllib.parse import parse_qsl, unquote
 import uuid
 
+from gyldan_viewer import agents
 from gyldan_viewer.commands import (
     is_command, is_desktop_id, is_reply, is_safe_integer, is_text, is_uuid, is_write,
 )
@@ -70,6 +71,7 @@ class GatewayConfig:
     token: str | None = None
     command_share: str = "ws-gyldan"
     watch_share: str = "ws-gyldan-concepts"
+    agent_token: str | None = None
 
     @property
     def mount_id(self) -> str:
@@ -425,6 +427,15 @@ class Gateway:
         self.by_scope: dict[str, dict] = {}
         self.submitting = 0
         self.token_digest = None if config.token is None else hashlib.sha256(config.token.encode()).digest()
+        self.agent_token_digest = (None if config.agent_token is None
+                                   else hashlib.sha256(config.agent_token.encode()).digest())
+        self.agents = None if config.agent_token is None else agents.AgentHub(
+            config.supplier, config.key_file, config.command_share, config.command_node,
+            config.watch_share, config.watch_node)
+
+    def close(self):
+        if self.agents is not None:
+            self.agents.close()
 
     def selection(self, scope: str) -> dict:
         with self.lock:
@@ -537,7 +548,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def route(self, method: str):
         path, _, query = self.path.partition("?")
-        if path in API_ROUTES:
+        if path in agents.ROUTES:
+            self.agent_api(method, path, query)
+        elif path in API_ROUTES:
             started = time.monotonic()
             self.status_sent = None
             try:
@@ -642,6 +655,36 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 with gateway.lock:
                     gateway.submitting -= 1
+
+    def agent_api(self, method: str, path: str, query: str):
+        """Agent waits and acks: a bearer agent token, never the browser's session or origin."""
+        hub = self.gateway.agents
+        try:
+            if hub is None:
+                raise agents.AgentError(404, "not_found", "This viewer does not serve agents.")
+            if self.headers.get("Origin") is not None or self.headers.get("Sec-Fetch-Site") is not None:
+                raise agents.AgentError(403, "forbidden", "Browsers cannot use the agent API.")
+            if not agents.authorized(self.gateway.agent_token_digest, self.headers.get("Authorization")):
+                raise agents.AgentError(401, "unauthorized", "Send the agent token from the endpoint file.")
+            if method != "POST" or query:
+                self.close_connection = True
+                self.send_error_json(405, "invalid_request", "Use POST without a query.",
+                                     [("Allow", "POST"), ("Connection", "close")])
+                return
+            body = self.read_body()
+            if path == agents.WAIT:
+                session, timeout, reset = agents.parse_wait(body)
+                result = hub.wait(session, timeout, reset)
+            else:
+                session, sequence = agents.parse_ack(body)
+                result = hub.ack(session, sequence)
+            self.send_json(200, {"v": 1, "ok": True, "result": result})
+        except agents.AgentError as error:
+            # The body may be unread, so do not parse it as a next request.
+            self.close_connection = True
+            self.send_error_json(error.status, error.code, str(error), [("Connection", "close")])
+        except Exception as error:  # noqa: BLE001 - reply instead of dropping the connection
+            self.send_failure(error)
 
     # Routes -------------------------------------------------------------------
 

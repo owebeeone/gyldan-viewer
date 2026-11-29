@@ -205,13 +205,14 @@ class Runtime:
     """Owns the run directory and every child process. Use as a context manager."""
 
     def __init__(self, bundle: Bundle, catalog: Path, mount: Mount, *, actor: str, read_only: bool, watch: bool,
-                 python: str = sys.executable, keep_run_directory: bool = False):
+                 agents: bool = False, python: str = sys.executable, keep_run_directory: bool = False):
         self.bundle = bundle
         self.catalog = catalog
         self.mount = mount
         self.actor = actor
         self.read_only = read_only
         self.watch = watch
+        self.agents = agents
         self.python = python
         self.keep = keep_run_directory
         self.directory: Path | None = None
@@ -267,6 +268,8 @@ class Runtime:
             worker += ["--allow-role", role.id]
         if self.read_only:
             worker.append("--read-only")
+        elif self.agents:
+            worker.append("--agents")
         return worker
 
     def _supplier(self, name: str, mode: str, node: str, share: str, key: Path, provider_key: Path):
