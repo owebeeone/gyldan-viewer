@@ -30,7 +30,9 @@ import sys
 from gyldan import ObjectHandle
 from gyldan_shared import Catalog
 from ontology import install_ontology
-with Catalog(sys.argv[1]).create("smoke") as database:
+# The disposable Windows fixture may be on a volume without directory flush support.
+options = {"directory_durability": "allow_best_effort"} if sys.platform == "win32" else {}
+with Catalog(sys.argv[1]).create("smoke", **options) as database:
     objects = ObjectHandle(database.get_handle("main"))
     install_ontology(objects)
     with objects.transaction():
