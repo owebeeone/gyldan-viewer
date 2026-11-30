@@ -59,10 +59,14 @@ def main():
         source = ROOT / "frontend" / name
         if source.exists():
             shutil.copy2(source, workspace / name)
-    fetch = [sys.executable, ROOT / "tools" / "fetch_sources.py", workspace / "sources", "--for", "frontend"]
+    sources = workspace / "sources"
+    fetch = [sys.executable, ROOT / "tools" / "fetch_sources.py", sources, "--for", "frontend"]
     for item in args.local:
         fetch += ["--local", item]
     run(fetch, ROOT)
+    # The browser build uses the same layout as a Glade development workspace.
+    (sources / "glade-browser").rename(sources / "glade")
+    link_directory(sources / "glial", sources / "glial-runtime")
 
     if args.update_lock:
         run(["pnpm", "install", "--lockfile-only", "--ignore-scripts"], workspace)
@@ -72,11 +76,11 @@ def main():
     for package in ("@owebeeone/grip-core", "@owebeeone/grip-react"):
         run(["pnpm", "--filter", package, "run", "build"], workspace)
 
-    ui = workspace / "sources" / "gyld-gyldan-ui"
+    ui = sources / "gyld-gyldan-ui"
     link_directory(ui / "node_modules", workspace / "node_modules")
     run(["npm", "ci", "--ignore-scripts", "--prefix", ui / "src" / "graphviz"], workspace)
     out = args.out.resolve()
-    glade_workspace = args.glade_workspace.resolve() if args.glade_workspace else workspace / "sources"
+    glade_workspace = args.glade_workspace.resolve() if args.glade_workspace else sources
     run(["node", workspace / "node_modules" / "vite" / "bin" / "vite.js", "build", "--configLoader", "native",
          "--outDir", out, "--emptyOutDir"], ui,
         env=dict(os.environ, GYLD_DIRECT_GLADE_WORKSPACE=str(glade_workspace)))

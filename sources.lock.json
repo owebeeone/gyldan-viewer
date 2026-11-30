@@ -4,7 +4,20 @@
     "tag": "v0.0.1-alpha.1",
     "commit": "8655f7c04e02304ef4252a62039f0a3ecef054ae",
     "used_for": [
-      "wheel",
+      "wheel"
+    ]
+  },
+  "glade-browser": {
+    "repository": "owebeeone/glade",
+    "commit": "8399f5f3753fa82e8fdeabee38119bd67ae375b7",
+    "used_for": [
+      "frontend"
+    ]
+  },
+  "taut": {
+    "repository": "owebeeone/taut",
+    "commit": "3c6d07ecb4cdb2496dd1a7524e270f8cc11a7640",
+    "used_for": [
       "frontend"
     ]
   },
@@ -32,7 +45,7 @@
   },
   "glial-runtime": {
     "repository": "owebeeone/glial-runtime",
-    "commit": "9d2faee7aa531f0ec5b46754b8e52b95abdf7ebd",
+    "commit": "f40c0d5c919960d7169ca2c7128b49f7624c496c",
     "used_for": [
       "frontend"
     ]
