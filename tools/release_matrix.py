@@ -3,8 +3,8 @@
     python tools/release_matrix.py VERSION              # write GitHub Actions outputs
     python tools/release_matrix.py VERSION --dist DIR   # verify DIR and write SHA256SUMS
 
-The wheels carry executables that do not link Python, so each platform has one
-py3-none wheel. The platforms match the gyldan release.
+The embedded supplier uses the CPython 3.12 stable ABI. There is one wheel per
+platform, matching the Gyldan release.
 """
 
 import argparse
@@ -43,7 +43,7 @@ def release_version(value):
 
 def builds():
     for platform in PLATFORMS:
-        yield dict(platform, tag=f"py3-none-{platform['platform']}")
+        yield dict(platform, tag=f"cp312-abi3-{platform['platform']}")
 
 
 def plan(version):

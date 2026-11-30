@@ -2,10 +2,10 @@
 
     python tools/fetch_sources.py build/sources --for wheel
     python tools/build_frontend.py build/web
-    python tools/build_wheel.py --sources build/sources --web build/web [--tag py3-none-PLATFORM]
+    python tools/build_wheel.py --sources build/sources --web build/web [--tag cp312-abi3-PLATFORM]
 
-The wheel carries two Rust executables (the Glade node and the Gyldan
-supplier), the Gyld worker modules, the built frontend and the Python launcher.
+The wheel carries the Glade node, the standalone API client, the embedded
+supplier extension, the Gyld catalog modules, and the viewer.
 The sources come from the commits pinned in sources.lock.json. Package metadata
 comes from pyproject.toml, whose version Gearu sets at release.
 """
@@ -33,7 +33,7 @@ from _files import remove_tree
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = ROOT / "src" / "gyldan_viewer"
 EXE = ".exe" if sys.platform == "win32" else ""
-WORKER_ENTRY = "glade_api"
+WORKER_ENTRY = "glade_embedded"
 # The supplier's development manifest reaches Glade through gwz sibling paths.
 GLADE_PATH_PREFIX = "../../../glade-wz/glade/"
 
@@ -51,10 +51,10 @@ def default_tag() -> str:
     machine = platform.machine().lower()
     if sys.platform == "darwin":
         major = int(platform.mac_ver()[0].split(".")[0])
-        return f"py3-none-macosx_{major}_0_{'arm64' if machine == 'arm64' else 'x86_64'}"
+        return f"cp312-abi3-macosx_{major}_0_{'arm64' if machine == 'arm64' else 'x86_64'}"
     if sys.platform == "win32":
-        return "py3-none-win_arm64" if machine in ("arm64", "aarch64") else "py3-none-win_amd64"
-    return f"py3-none-manylinux_2_34_{'aarch64' if machine in ('arm64', 'aarch64') else 'x86_64'}"
+        return "cp312-abi3-win_arm64" if machine in ("arm64", "aarch64") else "cp312-abi3-win_amd64"
+    return f"cp312-abi3-manylinux_2_34_{'aarch64' if machine in ('arm64', 'aarch64') else 'x86_64'}"
 
 
 def check_supplier_lock(supplier: Path, glade_commit: str):
@@ -76,6 +76,9 @@ def build_binaries(build: Path, sources: Path, catalog_source: Path, bundle: Pat
                     ignore=shutil.ignore_patterns("target", "__pycache__"))
     manifest = supplier / "Cargo.toml"
     text = manifest.read_text(encoding="utf-8")
+    if "python-extension" not in tomllib.loads(text).get("features", {}):
+        raise SystemExit("The pinned catalog does not include the embedded supplier. "
+                         "Use --catalog-worktree with an embedded-supplier catalog checkout.")
     if GLADE_PATH_PREFIX in text:
         # A development commit of the supplier: point it at the fetched Glade.
         manifest.write_text(text.replace(GLADE_PATH_PREFIX, glade.as_posix() + "/"), encoding="utf-8")
@@ -87,12 +90,19 @@ def build_binaries(build: Path, sources: Path, catalog_source: Path, bundle: Pat
     node_target, supplier_target = build / "target-node", build / "target-supplier"
     run(["cargo", "build", "--release", "--locked", "--manifest-path", glade / "node" / "Cargo.toml",
          "--bin", "glade-node", "--target-dir", node_target])
-    run(["cargo", "build", "--release", *supplier_locked, "--manifest-path", manifest,
-         "--target-dir", supplier_target])
+    supplier_build = ["cargo", "build", "--release", *supplier_locked, "--manifest-path", manifest,
+                      "--target-dir", supplier_target]
+    run([*supplier_build, "--bin", "gyldan-glade-api"])
+    run([*supplier_build, "--lib", "--features", "python-extension"],
+        env={**os.environ, "PYO3_PYTHON": sys.executable})
     destination = bundle / "bin"
     destination.mkdir(parents=True)
     shutil.copy2(node_target / "release" / f"glade-node{EXE}", destination)
     shutil.copy2(supplier_target / "release" / f"gyldan-glade-api{EXE}", destination)
+    library = {"win32": "gyldan_glade.dll", "darwin": "libgyldan_glade.dylib"}.get(
+        sys.platform, "libgyldan_glade.so")
+    shutil.copy2(supplier_target / "release" / library,
+                 bundle / ("gyldan_glade.pyd" if EXE else "gyldan_glade.abi3.so"))
     shutil.copy2(supplier / "gyldan-api.glade", bundle / "gyldan-api.glade")
     return not supplier_locked
 
@@ -189,8 +199,8 @@ def main():
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     parser.add_argument("--tag", default=default_tag())
     args = parser.parse_args()
-    if not re.fullmatch(r"py3-none-[a-z0-9_]+", args.tag):
-        parser.error("--tag must look like py3-none-PLATFORM")
+    if not re.fullmatch(r"cp312-abi3-[a-z0-9_]+", args.tag):
+        parser.error("--tag must look like cp312-abi3-PLATFORM")
     sources, web = args.sources.resolve(), args.web.resolve()
     if not (web / "index.html").is_file():
         parser.error(f"{web} has no index.html. Build the frontend first.")

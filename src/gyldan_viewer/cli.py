@@ -30,7 +30,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=0, help="the port to listen on (default: 0, any free port)")
     parser.add_argument("--actor", default="gyldan-viewer", help="the actor recorded with saved changes")
     parser.add_argument("--read-only", action="store_true", help="open the project without write access")
-    parser.add_argument("--no-watch", action="store_true", help="do not start live Concepts and workspace updates")
+    parser.add_argument("--no-watch", action="store_true",
+                        help="use ordinary reads for task history and disable live Concepts and workspace updates")
     parser.add_argument("--no-agents", action="store_true", help="do not serve agent context waits")
     parser.add_argument("--log-requests", action="store_true", help="log local agent API requests")
     parser.add_argument("--keep-run-directory", action="store_true", help="keep logs and keys after exit")

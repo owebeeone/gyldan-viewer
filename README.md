@@ -93,11 +93,16 @@ project.
 
 ## How it works
 
-The wheel contains a Glade node, the Gyldan supplier for Glade, the Gyld
-worker modules, the built frontend, and a Python launcher. The launcher
-starts a loopback Glade node and a supplier whose worker opens the catalog.
+The wheel contains the Glade node, a CPython 3.12 stable-ABI supplier
+extension, the standalone Glade API client, and the viewer. The launcher
+starts a loopback Glade node, opens the catalog in Python, and imports
+the supplier extension into that process.
 The static site serves the app and a short-lived launch grant. The browser
 uses a Glade WebSocket for catalog reads, writes, selection, and live updates.
+The first task-history page stays live over a subscription. Active history
+subscriptions can share a channel and return results independently.
+Use `--no-watch` for ordinary task-history reads and to disable live Concepts
+and workspace updates.
 
 Host agents use a separate loopback endpoint that calls the supplier through
 Glade. When agent watching is enabled, the launcher starts a separate
@@ -124,7 +129,8 @@ recorded commit from a local checkout, so uncommitted edits are never included.
 After changing a pinned frontend source, regenerate the frontend lockfile with
 `python tools/build_frontend.py build/web --update-lock`.
 
-For a local build, use the UI checkout's `npm run build` with
+The wheel-only build above needs a catalog pin with the embedded supplier
+extension. While testing that change locally, use the UI checkout's `npm run build` with
 `GYLD_DIRECT_GLADE_WORKSPACE` set to a Glade workspace with browser channel
 support. Fetch the wheel sources as above, then build with a compatible
 Gyldan catalog checkout.

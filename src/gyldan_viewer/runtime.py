@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import Future, TimeoutError as FutureTimeout
 from contextlib import ExitStack
 from dataclasses import dataclass
+from importlib.util import module_from_spec, spec_from_file_location
 import os
 from pathlib import Path
 import secrets
@@ -40,7 +41,7 @@ class Bundle:
     @classmethod
     def installed(cls) -> "Bundle":
         bundle = cls(Path(__file__).resolve().parent / "_bundle")
-        missing = [path for path in (bundle.node, bundle.supplier, bundle.worker, bundle.app,
+        missing = [path for path in (bundle.node, bundle.supplier, bundle.plugin, bundle.worker, bundle.app,
                                      bundle.web / "index.html", bundle.web / "direct-viewer.txt")
                    if not path.is_file()]
         if missing:
@@ -59,6 +60,10 @@ class Bundle:
     @property
     def worker(self) -> Path:
         return self.root / "client" / "glade_api.py"
+
+    @property
+    def plugin(self) -> Path:
+        return self.root / ("gyldan_glade.pyd" if WINDOWS else "gyldan_glade.abi3.so")
 
     @property
     def app(self) -> Path:
@@ -288,6 +293,40 @@ class Runtime:
         ], f"serving {share}/{SURFACE}", on_stderr=True)
         supplier.wait_ready()
 
+    def _embedded_supplier(self, plugin: Path):
+        client = str(self.bundle.worker.parent)
+        if client not in sys.path:
+            sys.path.insert(0, client)
+            self._stack.callback(sys.path.remove, client)
+        try:
+            from glade_embedded import EmbeddedCatalog
+
+            spec = spec_from_file_location("gyldan_glade", plugin)
+            extension = module_from_spec(spec)
+            spec.loader.exec_module(extension)
+            publication = extension.Provider()
+            service = EmbeddedCatalog(
+                self.catalog.resolve(), self.mount.database, self.mount.handle_id,
+                publication=publication,
+                project_id=self.mount.project_id, actor=self.actor, handle_label=self.mount.title,
+                allowed_roles=[role.id for role in self.mount.roles], read_only=self.read_only,
+                agents=self.agents and not self.read_only,
+            )
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            raise StartupError(f"Could not start the embedded Gyldan supplier. {error}") from error
+        self._stack.callback(service.close)
+
+        def start(node, share, key, provider_key, launch_key=None):
+            try:
+                supplier = extension.start(node, share, key.read_bytes(), provider_key.read_bytes(), service, publication,
+                                           launch_key=None if launch_key is None else launch_key.read_bytes(),
+                                           watches=self.watch)
+            except (OSError, RuntimeError) as error:
+                raise StartupError(f"Could not register the embedded Gyldan supplier. {error}") from error
+            self._stack.callback(supplier.close)
+
+        return start
+
     def _start(self) -> Services:
         self.directory = _private_directory("gyldan-viewer-")
         (self.directory / "logs").mkdir()
@@ -297,13 +336,21 @@ class Runtime:
         command_provider = _private_key(keys / "command-provider.key")
         viewer_launch_key = _private_key(keys / "viewer-launch.key")
 
+        plugin = getattr(self.bundle, "plugin", None)
+        embedded = self._embedded_supplier(plugin) if plugin is not None else None
         command_node = self._node("command-node", COMMAND_SHARE, command_provider)
-        self._supplier("command-supplier", "serve", command_node, COMMAND_SHARE, channel_key, command_provider,
-                       viewer_launch_key)
+        if embedded is None:
+            self._supplier("command-supplier", "serve", command_node, COMMAND_SHARE, channel_key, command_provider,
+                           viewer_launch_key)
+        else:
+            embedded(command_node, COMMAND_SHARE, channel_key, command_provider, viewer_launch_key)
 
         watch_node = None
         if self.watch and self.agents:
             watch_provider = _private_key(keys / "watch-provider.key")
             watch_node = self._node("watch-node", WATCH_SHARE, watch_provider)
-            self._supplier("watch-supplier", "serve-watch", watch_node, WATCH_SHARE, channel_key, watch_provider)
+            if embedded is None:
+                self._supplier("watch-supplier", "serve-watch", watch_node, WATCH_SHARE, channel_key, watch_provider)
+            else:
+                embedded(watch_node, WATCH_SHARE, channel_key, watch_provider)
         return Services(self.bundle.supplier, channel_key, command_node, watch_node, viewer_launch_key)
