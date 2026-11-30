@@ -20,14 +20,8 @@ lists the projects it found. Choose one with `--database`, `--project` or
 
 ## Choose an address
 
-The viewer listens on `127.0.0.1` and a free port by default. Use `--port` to
-choose the port.
-
-`--host` sets another address, such as `0.0.0.0` for every network interface.
-On an address other than loopback, the viewer requires an access token. It
-prints a new token at startup, or reads one from `--token-file`. Enter the
-token in the browser when the viewer asks for it. The connection is not
-encrypted, so use it only on a trusted network.
+The viewer listens on loopback at `127.0.0.1` and chooses a free port by
+default. Use `--port` to pick a port.
 
 ## Other options
 
@@ -100,17 +94,14 @@ project.
 ## How it works
 
 The wheel contains a Glade node, the Gyldan supplier for Glade, the Gyld
-worker modules, the built viewer frontend and a Python gateway. At startup the
-viewer:
+worker modules, the built frontend, and a Python launcher. The launcher
+starts a loopback Glade node and a supplier whose worker opens the catalog.
+The static site serves the app and a short-lived launch grant. The browser
+uses a Glade WebSocket for catalog reads, writes, selection, and live updates.
 
-1. Creates a private run directory with new channel and provider keys.
-2. Starts one Glade node for commands and one for live updates, each on a free
-   loopback port.
-3. Starts a supplier for each node. The supplier runs the Gyld worker, which
-   opens the catalog with the installed `gyldan` package.
-4. Serves the frontend and the gateway's API on the chosen address. The
-   command worker also serves `agent.offer` and `agent.ack`, and the gateway
-   keeps one `agent.watch` open on the watch node to wake waiting agents.
+Host agents use a separate loopback endpoint that calls the supplier through
+Glade. When agent watching is enabled, the launcher starts a separate
+Glade watch node for agent context updates.
 
 Stopping the viewer stops every process and deletes the run directory.
 
@@ -132,6 +123,29 @@ The frontend is the same on every platform. `--local NAME=PATH` exports the
 recorded commit from a local checkout, so uncommitted edits are never included.
 After changing a pinned frontend source, regenerate the frontend lockfile with
 `python tools/build_frontend.py build/web --update-lock`.
+
+For a local build, use the UI checkout's `npm run build` with
+`GYLD_DIRECT_GLADE_WORKSPACE` set to a Glade workspace with browser channel
+support. Fetch the wheel sources as above, then build with a compatible
+Gyldan catalog checkout.
+
+```sh
+python tools/build_wheel.py --sources build/sources --web /path/to/web \
+  --catalog-worktree /path/to/gyld-gyldan-db
+```
+
+The resulting wheel's `gyldan-viewer` command prints the loopback website.
+Open that address in a browser. The page includes a short-lived, one-time
+grant that Glial redeems over the direct connection to Glade. Opening the
+address again or reloading gets a new grant. The launcher keeps its signing
+key private. Agent endpoints, when enabled, use a separate loopback listener.
+Publishing this viewer requires browser-channel-capable frontend, Glade
+client, and supplier sources in `sources.lock.json`.
+
+To smoke-test an installed wheel in Chrome, pass
+`--direct-browser /path/to/gyld-gyldan-ui/scripts/test-direct-website.mjs` and
+`--chrome /path/to/chrome` to `tools/smoke.py`. Use a fixture work directory
+on a volume that supports Gyldan's directory durability.
 
 Run the tests with `python -m unittest discover -s tests`.
 

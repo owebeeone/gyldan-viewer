@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import ipaddress
 from pathlib import Path
 import secrets
 import signal
@@ -11,10 +10,11 @@ import sys
 import threading
 
 from gyldan_viewer import __version__
-from gyldan_viewer.agents import Endpoint
+from gyldan_viewer.agent_server import AgentServer
+from gyldan_viewer.agents import AgentHub, Endpoint
 from gyldan_viewer.discovery import DiscoveryError, choose_mount, find_mounts
-from gyldan_viewer.gateway import Gateway, GatewayConfig, Server
-from gyldan_viewer.runtime import Bundle, Runtime, StartupError
+from gyldan_viewer.runtime import Bundle, COMMAND_SHARE, Runtime, StartupError, WATCH_SHARE
+from gyldan_viewer.static_site import StaticViewerServer
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -27,38 +27,15 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--project", help="the project UUID, when the database holds more than one")
     parser.add_argument("--handle", help="the handle UUID to serve the project from")
     parser.add_argument("--list", action="store_true", help="list the catalog's projects and exit")
-    parser.add_argument("--host", default="127.0.0.1",
-                        help="the address to listen on (default: 127.0.0.1). Any other address requires a token")
     parser.add_argument("--port", type=int, default=0, help="the port to listen on (default: 0, any free port)")
-    parser.add_argument("--token-file", type=Path, help="read the browser access token from this file")
     parser.add_argument("--actor", default="gyldan-viewer", help="the actor recorded with saved changes")
     parser.add_argument("--read-only", action="store_true", help="open the project without write access")
     parser.add_argument("--no-watch", action="store_true", help="do not start live Concepts and workspace updates")
     parser.add_argument("--no-agents", action="store_true", help="do not serve agent context waits")
-    parser.add_argument("--log-requests", action="store_true", help="print each API request and its duration")
+    parser.add_argument("--log-requests", action="store_true", help="log local agent API requests")
     parser.add_argument("--keep-run-directory", action="store_true", help="keep logs and keys after exit")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
-
-
-def _is_loopback(host: str) -> bool:
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def _token(args, parser) -> str | None:
-    if args.token_file is not None:
-        token = args.token_file.read_text(encoding="utf-8").strip()
-        if not token or len(token) > 1024 or any(not "!" <= char <= "~" for char in token):
-            parser.error("the token file must hold 1 to 1024 printable ASCII characters without spaces")
-        return token
-    if _is_loopback(args.host):
-        return None
-    return secrets.token_urlsafe(32)
 
 
 def main(argv=None) -> int:
@@ -67,8 +44,6 @@ def main(argv=None) -> int:
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
     catalog = args.catalog.expanduser().resolve()
-    token = _token(args, parser)
-
     try:
         mounts = find_mounts(catalog, args.database)
         if args.list:
@@ -87,52 +62,51 @@ def main(argv=None) -> int:
                       watch=not args.no_watch, agents=serve_agents, keep_run_directory=args.keep_run_directory)
     try:
         with runtime as services:
-            config = GatewayConfig(
-                supplier=services.supplier, key_file=services.key_file, command_node=services.command_node,
-                watch_node=services.watch_node, label=mount.title,
-                roles=[{"id": role.id, "label": role.label} for role in mount.roles],
-                web=bundle.web, token=token, agent_token=secrets.token_urlsafe(32) if serve_agents else None,
-            )
-            gateway = Gateway(config, args.log_requests)
-            try:
-                server = Server((args.host, args.port), gateway)
-            except OSError as error:
-                gateway.close()
-                print(f"gyldan-viewer: cannot listen on {args.host}:{args.port}: {error}", file=sys.stderr)
-                return 1
-            host, port = server.server_address[:2]
-            shown = f"[{host}]" if ":" in host else host
-            print(f"Gyldan viewer listening at http://{shown}:{port}/", flush=True)
-            local = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
-            local = f"[{local}]" if ":" in local else local
-            endpoint = Endpoint(catalog, f"http://{local}:{port}", config.agent_token) if serve_agents else None
-            if token is not None and args.token_file is None:
-                print(f"Access token: {token}", flush=True)
-            if token is not None:
-                print("This connection is not encrypted. Use it only on a trusted network.", flush=True)
             if args.keep_run_directory:
                 print(f"Logs and keys: {runtime.directory}", flush=True)
-            print("Press Ctrl+C to stop.", flush=True)
-            try:
-                if endpoint is None:
-                    _serve(server)
-                else:
-                    with endpoint:
-                        print(f"Agents: {endpoint.path}", flush=True)
-                        _serve(server)
-            finally:
-                gateway.close()
+            _serve_viewer(args, catalog, bundle, services, serve_agents)
     except StartupError as error:
         print(f"gyldan-viewer: {error}", file=sys.stderr)
         if runtime.directory is not None:
             print(f"Logs: {runtime.directory / 'logs'}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as error:
+        print(f"gyldan-viewer: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         pass
     return 0
 
 
-def _serve(server: Server):
+def _serve_viewer(args, catalog, bundle, services, serve_agents):
+    with StaticViewerServer(bundle.web, services.command_node, args.port,
+                            launch_key=services.viewer_launch_key_file.read_bytes()) as site:
+        host, port = site.server_address
+        print(f"Gyldan viewer listening at http://{host}:{port}/", flush=True)
+        print("Press Ctrl+C to stop.", flush=True)
+        if not serve_agents:
+            _serve(site)
+            return
+        token = secrets.token_urlsafe(32)
+        hub = AgentHub(services.supplier, services.key_file, COMMAND_SHARE, services.command_node,
+                       WATCH_SHARE, services.watch_node)
+        try:
+            with AgentServer(hub, token, log_requests=args.log_requests) as agent_server:
+                authority = f"http://127.0.0.1:{agent_server.server_address[1]}"
+                with Endpoint(catalog, authority, token) as endpoint:
+                    thread = threading.Thread(target=agent_server.serve_forever, daemon=True)
+                    thread.start()
+                    try:
+                        print(f"Agents: {endpoint.path}", flush=True)
+                        _serve(site)
+                    finally:
+                        agent_server.shutdown()
+                        thread.join()
+        finally:
+            hub.close()
+
+
+def _serve(server: StaticViewerServer):
     stopping = threading.Event()
 
     def stop(*_):

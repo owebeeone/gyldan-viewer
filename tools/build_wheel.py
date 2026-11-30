@@ -68,11 +68,11 @@ def check_supplier_lock(supplier: Path, glade_commit: str):
                                  f"not Glade commit {glade_commit}")
 
 
-def build_binaries(build: Path, sources: Path, bundle: Path, glade_commit: str):
+def build_binaries(build: Path, sources: Path, catalog_source: Path, bundle: Path, glade_commit: str):
     glade = (sources / "glade").resolve()
     supplier = build / "supplier"
     remove_tree(supplier)
-    shutil.copytree(sources / "gyld-gyldan-db" / "glade-api", supplier,
+    shutil.copytree(catalog_source / "glade-api", supplier,
                     ignore=shutil.ignore_patterns("target", "__pycache__"))
     manifest = supplier / "Cargo.toml"
     text = manifest.read_text(encoding="utf-8")
@@ -118,10 +118,10 @@ def worker_modules(client: Path) -> list[Path]:
     return sorted(client / f"{module}.py" for module in seen)
 
 
-def build_worker(sources: Path, bundle: Path):
+def build_worker(catalog_source: Path, bundle: Path):
     destination = bundle / "client"
     destination.mkdir(parents=True)
-    for module in worker_modules(sources / "gyld-gyldan-db"):
+    for module in worker_modules(catalog_source):
         shutil.copy2(module, destination)
 
 
@@ -183,6 +183,8 @@ def main():
     parser.add_argument("--sources", type=Path, required=True,
                         help="the wheel sources fetched by tools/fetch_sources.py --for wheel")
     parser.add_argument("--web", type=Path, required=True, help="the frontend built by tools/build_frontend.py")
+    parser.add_argument("--catalog-worktree", type=Path,
+                        help="build the supplier and worker from an explicit local Gyldan catalog checkout")
     parser.add_argument("--build", type=Path, default=ROOT / "build" / "wheel")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     parser.add_argument("--tag", default=default_tag())
@@ -192,17 +194,34 @@ def main():
     sources, web = args.sources.resolve(), args.web.resolve()
     if not (web / "index.html").is_file():
         parser.error(f"{web} has no index.html. Build the frontend first.")
+    marker = web / "direct-viewer.txt"
+    if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != "gyldan-direct-viewer-v1":
+        parser.error(f"{web} is not a Glade-only viewer build. Build the current viewer frontend first.")
     lock = json.loads((ROOT / "sources.lock.json").read_text(encoding="utf-8"))
+    catalog_source = args.catalog_worktree.resolve() if args.catalog_worktree else sources / "gyld-gyldan-db"
+    if not (catalog_source / "glade-api" / "Cargo.toml").is_file() or not (catalog_source / "glade_api.py").is_file():
+        parser.error(f"{catalog_source} does not contain the Gyldan catalog supplier and worker")
 
     build = args.build.resolve()
     bundle = build / "bundle"
     remove_tree(bundle)
     bundle.mkdir(parents=True)
-    unlocked_supplier = build_binaries(build, sources, bundle, lock["glade"]["commit"])
-    build_worker(sources, bundle)
+    unlocked_supplier = build_binaries(build, sources, catalog_source, bundle, lock["glade"]["commit"])
+    help_text = subprocess.check_output([bundle / "bin" / f"gyldan-glade-api{EXE}", "--help"])
+    if b"--viewer-launch-key-file" not in help_text or b"--no-viewer-watch" not in help_text:
+        parser.error("the frontend requires a supplier with browser channel support; "
+                     "pass a compatible catalog checkout with --catalog-worktree")
+    build_worker(catalog_source, bundle)
     shutil.copytree(web, bundle / "web")
     provenance = {name: {"commit": source["commit"], **({"tag": source["tag"]} if "tag" in source else {})}
                   for name, source in lock.items()}
+    if args.catalog_worktree:
+        git = ["git", "-C", str(catalog_source)]
+        provenance["gyld-gyldan-db"] = {
+            "commit": subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip(),
+            "local_worktree": True,
+            "modified": bool(subprocess.check_output([*git, "status", "--porcelain=v1"], text=True).strip()),
+        }
     if unlocked_supplier:
         provenance["gyld-gyldan-db"]["supplier_glade"] = "path dependency on the fetched Glade"
     result = write_wheel(args.dist.resolve(), args.tag, bundle, provenance)

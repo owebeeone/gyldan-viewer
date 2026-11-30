@@ -1,7 +1,7 @@
 """Check the agent wait and ack routes and the gyld-agent client.
 
-A fake supplier stands in for gyldan-glade-api, as in test_gateway.py. The
-end-to-end path through Glade and a catalog is covered in gyld-gyldan-db.
+A fake supplier stands in for gyldan-glade-api. The end-to-end path through
+Glade and a catalog is covered in gyld-gyldan-db.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from gyldan_viewer import agent_client, agents  # noqa: E402
-from gyldan_viewer.gateway import Gateway, GatewayConfig, Server  # noqa: E402
+from gyldan_viewer.agent_server import AgentServer  # noqa: E402
 
 OFFERING = "11111111-1111-4111-8111-111111111111"
 QUIET = "22222222-2222-4222-8222-222222222222"
@@ -79,15 +79,9 @@ class AgentRouteTest(unittest.TestCase):
             supplier.chmod(supplier.stat().st_mode | stat.S_IXUSR)
         key = cls.directory / "channel.key"
         key.write_bytes(secrets.token_bytes(32))
-        web = cls.directory / "web"
-        web.mkdir()
-        (web / "index.html").write_text("<!doctype html>", encoding="utf-8")
-        config = GatewayConfig(
-            supplier=supplier, key_file=key, command_node="ws://127.0.0.1:1", watch_node="ws://127.0.0.1:2",
-            label="Test", roles=[], web=web, agent_token=cls.token,
-        )
-        cls.gateway = Gateway(config)
-        cls.server = Server(("127.0.0.1", 0), cls.gateway)
+        cls.hub = agents.AgentHub(supplier, key, "ws-gyldan", "ws://127.0.0.1:1",
+                                  "ws-gyldan-concepts", "ws://127.0.0.1:2")
+        cls.server = AgentServer(cls.hub, cls.token)
         cls.port = cls.server.server_address[1]
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
@@ -95,7 +89,7 @@ class AgentRouteTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
-        cls.gateway.close()
+        cls.hub.close()
 
     def post(self, route, body, headers=None, token=True, timeout=30):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
@@ -113,6 +107,11 @@ class AgentRouteTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual((reply["result"]["status"], reply["result"]["sequence"]), ("offer", 7))
         self.assertTrue(reply["result"]["reset"])
+
+    def test_agent_listener_cannot_execute_viewer_commands(self):
+        status, _ = self.post("/api/gyld/command", {"v": 1, "op": "task.list", "args": {}})
+        self.assertEqual(status, 404)
+
 
     def test_wait_times_out_when_nothing_changes(self):
         started = time.monotonic()

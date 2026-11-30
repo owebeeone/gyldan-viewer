@@ -5,7 +5,7 @@ too: ``agent.offer`` returns a session's one outstanding context delivery and
 ``agent.ack`` records that the agent saw it. An ``agent.watch`` on the watch
 node reports commits, and a wait asks for a fresh offer after each one.
 
-Agents find the gateway through an endpoint file named for the catalog. It
+Agents find the agent server through an endpoint file named for the catalog. It
 holds the address and the agent token, and only the user can read it.
 """
 
@@ -153,7 +153,7 @@ class _CommandChannel:
         threading.Thread(target=receive, args=(self.process, self.replies), daemon=True).start()
         if not ready.wait(10):
             self._close()
-            raise AgentError(502, "unavailable", "The gateway could not open a Glade stream for agents.")
+            raise AgentError(502, "unavailable", "The agent server could not open a Glade stream.")
 
     def _close(self):
         _kill(self.process)
@@ -177,7 +177,7 @@ class _CommandChannel:
                 frame = None
             if not isinstance(frame, dict) or frame.get("id") != identity or not isinstance(frame.get("reply"), dict):
                 self._close()
-                raise AgentError(502, "unavailable", "The gateway could not read from Gyldan.")
+                raise AgentError(502, "unavailable", "The agent server could not read through Glade.")
             return frame["reply"]
 
     def close(self):

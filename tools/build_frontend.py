@@ -1,6 +1,6 @@
 """Build the viewer frontend from the pinned sources.
 
-    python tools/build_frontend.py OUT [--build DIR] [--local NAME=PATH ...] [--update-lock]
+    python tools/build_frontend.py OUT [--build DIR] [--local NAME=PATH ...] [--glade-workspace PATH] [--update-lock]
 
 The frontend is the same on every platform, so a release builds it once and
 hands it to each wheel build. The build workspace in frontend/ lists the pinned
@@ -12,6 +12,7 @@ match, after a change to the pinned sources.
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -23,9 +24,9 @@ ROOT = Path(__file__).resolve().parent.parent
 WINDOWS = sys.platform == "win32"
 
 
-def run(command, cwd):
+def run(command, cwd, *, env=None):
     print("+", " ".join(str(part) for part in command), flush=True)
-    subprocess.run([str(part) for part in command], cwd=cwd, check=True, shell=WINDOWS)
+    subprocess.run([str(part) for part in command], cwd=cwd, check=True, shell=WINDOWS, env=env)
 
 
 def link_directory(link: Path, target: Path):
@@ -44,6 +45,9 @@ def main():
     parser.add_argument("--build", type=Path, default=ROOT / "build" / "frontend")
     parser.add_argument("--local", action="append", default=[], metavar="NAME=PATH",
                         help="export this source from a local checkout instead of fetching it")
+    parser.add_argument("--glade-workspace", type=Path,
+                        default=os.environ.get("GYLD_DIRECT_GLADE_WORKSPACE"),
+                        help="local Glade workspace with browser channel support")
     parser.add_argument("--update-lock", action="store_true",
                         help="regenerate frontend/pnpm-lock.yaml instead of requiring it to match")
     args = parser.parse_args()
@@ -72,10 +76,13 @@ def main():
     link_directory(ui / "node_modules", workspace / "node_modules")
     run(["npm", "ci", "--ignore-scripts", "--prefix", ui / "src" / "graphviz"], workspace)
     out = args.out.resolve()
+    glade_workspace = args.glade_workspace.resolve() if args.glade_workspace else workspace / "sources"
     run(["node", workspace / "node_modules" / "vite" / "bin" / "vite.js", "build", "--configLoader", "native",
-         "--outDir", out, "--emptyOutDir"], ui)
-    if not (out / "index.html").is_file():
-        raise SystemExit(f"The frontend build wrote no index.html to {out}")
+         "--outDir", out, "--emptyOutDir"], ui,
+        env=dict(os.environ, GYLD_DIRECT_GLADE_WORKSPACE=str(glade_workspace)))
+    if not (out / "index.html").is_file() or not (out / "direct-viewer.txt").is_file():
+        raise SystemExit("The pinned frontend did not build a Glade-only viewer. "
+                         "Update the frontend and Glade source pins together.")
     print(f"Built the frontend in {out}")
 
 

@@ -40,7 +40,8 @@ class Bundle:
     @classmethod
     def installed(cls) -> "Bundle":
         bundle = cls(Path(__file__).resolve().parent / "_bundle")
-        missing = [path for path in (bundle.node, bundle.supplier, bundle.worker, bundle.app, bundle.web / "index.html")
+        missing = [path for path in (bundle.node, bundle.supplier, bundle.worker, bundle.app,
+                                     bundle.web / "index.html", bundle.web / "direct-viewer.txt")
                    if not path.is_file()]
         if missing:
             raise StartupError("This gyldan-viewer installation is incomplete. Missing: "
@@ -70,12 +71,13 @@ class Bundle:
 
 @dataclass(frozen=True)
 class Services:
-    """What the gateway needs to open channels."""
+    """Addresses and credentials for the launched Glade services."""
 
     supplier: Path
     key_file: Path
     command_node: str
     watch_node: str | None
+    viewer_launch_key_file: Path
 
 
 class _KillOnExitJob:
@@ -272,9 +274,14 @@ class Runtime:
             worker.append("--agents")
         return worker
 
-    def _supplier(self, name: str, mode: str, node: str, share: str, key: Path, provider_key: Path):
+    def _supplier(self, name: str, mode: str, node: str, share: str, key: Path, provider_key: Path,
+                  viewer_launch_key: Path | None = None):
         passed = [argument for variable in WORKER_ENVIRONMENT if variable in self._environment()
                   for argument in ("--worker-env", variable)]
+        if viewer_launch_key is not None:
+            passed += ["--viewer-launch-key-file", viewer_launch_key]
+            if not self.watch:
+                passed.append("--no-viewer-watch")
         supplier = self._child(name, [
             self.bundle.supplier, mode, "--node", node, "--key-file", key, "--provider-key-file", provider_key,
             "--share", share, *passed, "--", *self._worker_command(),
@@ -288,13 +295,15 @@ class Runtime:
         keys.mkdir()
         channel_key = _private_key(keys / "channel.key")
         command_provider = _private_key(keys / "command-provider.key")
+        viewer_launch_key = _private_key(keys / "viewer-launch.key")
 
         command_node = self._node("command-node", COMMAND_SHARE, command_provider)
-        self._supplier("command-supplier", "serve", command_node, COMMAND_SHARE, channel_key, command_provider)
+        self._supplier("command-supplier", "serve", command_node, COMMAND_SHARE, channel_key, command_provider,
+                       viewer_launch_key)
 
         watch_node = None
-        if self.watch:
+        if self.watch and self.agents:
             watch_provider = _private_key(keys / "watch-provider.key")
             watch_node = self._node("watch-node", WATCH_SHARE, watch_provider)
             self._supplier("watch-supplier", "serve-watch", watch_node, WATCH_SHARE, channel_key, watch_provider)
-        return Services(self.bundle.supplier, channel_key, command_node, watch_node)
+        return Services(self.bundle.supplier, channel_key, command_node, watch_node, viewer_launch_key)
