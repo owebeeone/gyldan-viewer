@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from gyldan_viewer import codex_bridge as bridge  # noqa: E402
+from gyldan_viewer import codex_tasks  # noqa: E402
 
 
 def offer(sequence=7, mode="full"):
@@ -112,3 +113,30 @@ class ListenerTest(unittest.TestCase):
         self.assertEqual(ack.call_count, 2)
         ack.assert_called_with(self.args, "session-1", 7)
         server.deliver.assert_called_once_with("thread-1", offer(), 10)
+
+
+class TaskToolsTest(unittest.TestCase):
+    args = SimpleNamespace(session="session-1", task="task-1", task_note=None)
+
+    def call(self, tool, arguments, call_id="call-1"):
+        return {"threadId": "thread-1", "turnId": "turn-1", "tool": "gyld_task_" + tool,
+                "callId": call_id, "arguments": arguments}
+
+    def test_targeted_tool_rejects_other_tasks_and_retries_the_same_operation(self):
+        tools = codex_tasks.TaskTools(self.args, "task-1")
+        with patch.object(codex_tasks, "task_call", side_effect=[bridge.Unavailable(), {"status": "completed"}]) as invoke:
+            self.assertFalse(tools.invoke(self.call("complete", {"task_id": "task-2"}))[0])
+            self.assertEqual(tools.invoke(self.call("complete", {"task_id": "task-1"})), (True, {"status": "completed"}))
+        self.assertEqual(invoke.call_count, 2)
+        self.assertEqual(invoke.call_args_list[0], invoke.call_args_list[1])
+
+    def test_note_only_turn_accepts_exact_text_and_reuses_its_receipt(self):
+        args = SimpleNamespace(session="session-1", task="task-1", task_note="test task done")
+        tools = codex_tasks.TaskTools(args, "task-1")
+        with patch.object(codex_tasks, "task_call", return_value={"status": "completed"}) as invoke:
+            self.assertFalse(tools.invoke(self.call("complete", {"task_id": "task-1"}))[0])
+            self.assertFalse(tools.invoke(self.call("add_note", {"task_id": "task-1", "note": "test task done!"}))[0])
+            for call_id in ("first", "retry"):
+                self.assertTrue(tools.invoke(self.call("add_note", {"task_id": "task-1", "note": "test task done"}, call_id))[0])
+        self.assertEqual(invoke.call_count, 2)
+        self.assertEqual(invoke.call_args_list[0], invoke.call_args_list[1])

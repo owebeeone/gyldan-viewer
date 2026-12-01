@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from typing import Callable
 
 from gyldan_viewer.discovery import Mount
 
@@ -83,6 +84,7 @@ class Services:
     command_node: str
     watch_node: str | None
     viewer_launch_key_file: Path
+    database_tool: Callable[[str, dict], dict] | None = None
 
 
 class _KillOnExitJob:
@@ -212,7 +214,8 @@ class Runtime:
     """Owns the run directory and every child process. Use as a context manager."""
 
     def __init__(self, bundle: Bundle, catalog: Path, mount: Mount, *, actor: str, read_only: bool, watch: bool,
-                 agents: bool = False, python: str = sys.executable, keep_run_directory: bool = False):
+                 agents: bool = False, python: str = sys.executable, keep_run_directory: bool = False,
+                 database_mcp: bool = False):
         self.bundle = bundle
         self.catalog = catalog
         self.mount = mount
@@ -222,6 +225,8 @@ class Runtime:
         self.agents = agents
         self.python = python
         self.keep = keep_run_directory
+        self.database_mcp = database_mcp
+        self._database_tool: Callable[[str, dict], dict] | None = None
         self.directory: Path | None = None
         self._stack = ExitStack()
 
@@ -315,6 +320,11 @@ class Runtime:
         except (ImportError, OSError, RuntimeError, ValueError) as error:
             raise StartupError(f"Could not start the embedded Gyldan supplier. {error}") from error
         self._stack.callback(service.close)
+        if self.database_mcp:
+            database_tool = getattr(service, "database_tool", None)
+            if not callable(database_tool):
+                raise StartupError("Database MCP requires an embedded supplier with database tools.")
+            self._database_tool = database_tool
 
         def start(node, share, key, provider_key, launch_key=None):
             try:
@@ -328,6 +338,9 @@ class Runtime:
         return start
 
     def _start(self) -> Services:
+        plugin = getattr(self.bundle, "plugin", None)
+        if self.database_mcp and plugin is None:
+            raise StartupError("Database MCP requires the embedded catalog supplier.")
         self.directory = _private_directory("gyldan-viewer-")
         (self.directory / "logs").mkdir()
         keys = self.directory / "keys"
@@ -336,7 +349,6 @@ class Runtime:
         command_provider = _private_key(keys / "command-provider.key")
         viewer_launch_key = _private_key(keys / "viewer-launch.key")
 
-        plugin = getattr(self.bundle, "plugin", None)
         embedded = self._embedded_supplier(plugin) if plugin is not None else None
         command_node = self._node("command-node", COMMAND_SHARE, command_provider)
         if embedded is None:
@@ -353,4 +365,5 @@ class Runtime:
                 self._supplier("watch-supplier", "serve-watch", watch_node, WATCH_SHARE, channel_key, watch_provider)
             else:
                 embedded(watch_node, WATCH_SHARE, channel_key, watch_provider)
-        return Services(self.bundle.supplier, channel_key, command_node, watch_node, viewer_launch_key)
+        return Services(self.bundle.supplier, channel_key, command_node, watch_node, viewer_launch_key,
+                        self._database_tool)

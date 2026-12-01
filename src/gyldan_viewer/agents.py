@@ -29,7 +29,9 @@ from gyldan_viewer.runtime import WORKER_ENVIRONMENT, _contain as contain
 WAIT = "/api/gyld/agent/wait"
 ACK = "/api/gyld/agent/ack"
 RESOLVE = "/api/gyld/agent/resolve"
-ROUTES = {WAIT, ACK, RESOLVE}
+TASK = "/api/gyld/agent/task"
+ROUTES = {WAIT, ACK, RESOLVE, TASK}
+TASK_ACTIONS = frozenset({"list", "get", "claim", "add_note", "complete", "release", "publish_output", "create", "assign", "obsolete"})
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 MAX_WAIT = 3300
 CALL_TIMEOUT = 120
@@ -292,7 +294,8 @@ class AgentHub:
             error = reply.get("error") or {}
             if error.get("code") != "busy":
                 code = str(error.get("code", "unavailable"))
-                status = {"session_unavailable": 409, "invalid_request": 400}.get(code, 502)
+                status = {"session_unavailable": 409, "task_rejected": 409, "conflict": 409,
+                          "forbidden": 403, "invalid_request": 400}.get(code, 502)
                 raise AgentError(status, code, str(error.get("message", "")))
             time.sleep(BUSY_RETRY)
 
@@ -302,6 +305,9 @@ class AgentHub:
     def resolve(self, session: str, folder: str | None) -> dict:
         """Find a session's UUID from its UUID or its name, in the project or one Gyld folder."""
         return self._call("agent.resolve", {"session": session, **({} if folder is None else {"folder": folder})})
+
+    def task(self, command: dict) -> dict:
+        return self._call("agent.task", command)
 
     def close(self):
         with self.changed:
@@ -337,6 +343,15 @@ def parse_resolve(body) -> tuple[str, str | None]:
             or ("folder" in body and (not isinstance(body["folder"], str) or not UUID.match(body["folder"])))):
         raise AgentError(400, "invalid_request", "Send a session name or UUID, and optionally a folder UUID.")
     return body["session"], body.get("folder")
+
+
+def parse_task(body) -> dict:
+    if (not isinstance(body, dict) or body.keys() != {"session", "action", "arguments", "request_id"}
+            or any(not isinstance(body[key], str) or not UUID.fullmatch(body[key]) for key in ("session", "request_id"))
+            or not isinstance(body["action"], str) or body["action"] not in TASK_ACTIONS
+            or not isinstance(body["arguments"], dict)):
+        raise AgentError(400, "invalid_request", "Send a session, task action, arguments, and request UUID.")
+    return {**body, "session": body["session"].lower(), "request_id": body["request_id"].lower()}
 
 
 def authorized(token_digest: bytes, header: str | None) -> bool:

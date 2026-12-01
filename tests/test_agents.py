@@ -51,6 +51,8 @@ if mode == "stream":
                      "folder": args.get("folder")}}}}
         elif command["op"] == "agent.ack" and args["session"] != "{UNKNOWN}":
             reply = {{"v": 1, "ok": True, "result": {{"acknowledged": args["sequence"]}}}}
+        elif command["op"] == "agent.task" and args["session"] == "{OFFERING}":
+            reply = {{"v": 1, "ok": True, "result": {{"action": args["action"], "request_id": args["request_id"]}}}}
         else:
             reply = {{"v": 1, "ok": False, "error": {{"code": "session_unavailable", "message": "no such session"}}}}
         print(json.dumps({{"id": frame["id"], "reply": reply}}), flush=True)
@@ -81,7 +83,7 @@ class AgentRouteTest(unittest.TestCase):
         key.write_bytes(secrets.token_bytes(32))
         cls.hub = agents.AgentHub(supplier, key, "ws-gyldan", "ws://127.0.0.1:1",
                                   "ws-gyldan-concepts", "ws://127.0.0.1:2")
-        cls.server = AgentServer(cls.hub, cls.token)
+        cls.server = AgentServer(cls.hub, cls.token, frozenset({OFFERING}))
         cls.port = cls.server.server_address[1]
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
@@ -112,6 +114,15 @@ class AgentRouteTest(unittest.TestCase):
         status, _ = self.post("/api/gyld/command", {"v": 1, "op": "task.list", "args": {}})
         self.assertEqual(status, 404)
 
+    def test_task_tools_require_host_agent_credentials_and_an_enabled_session(self):
+        body = {"session": OFFERING, "action": "list", "arguments": {}, "request_id": str(uuid.uuid4())}
+        self.assertEqual(self.post(agents.TASK, body, token=False)[0], 401)
+        self.assertEqual(self.post(agents.TASK, body, {"Origin": "http://localhost"})[0], 403)
+        self.assertEqual(self.post(agents.TASK, {**body, "session": QUIET})[0], 403)
+        self.assertEqual(self.post(agents.TASK, {**body, "action": "ack"})[0], 400)
+        status, reply = self.post(agents.TASK, body)
+        self.assertEqual(status, 200)
+        self.assertEqual(reply["result"], {"action": "list", "request_id": body["request_id"]})
 
     def test_wait_times_out_when_nothing_changes(self):
         started = time.monotonic()

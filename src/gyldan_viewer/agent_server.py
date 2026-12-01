@@ -82,6 +82,11 @@ class _AgentHandler(BaseHTTPRequestHandler):
                 result = hub.wait(*agents.parse_wait(body))
             elif path == agents.RESOLVE:
                 result = hub.resolve(*agents.parse_resolve(body))
+            elif path == agents.TASK:
+                command = agents.parse_task(body)
+                if command["session"] not in self.server.work_sessions:
+                    raise agents.AgentError(403, "forbidden", "Task tools are disabled for this session.")
+                result = hub.task(command)
             else:
                 result = hub.ack(*agents.parse_ack(body))
         except agents.AgentError as error:
@@ -94,8 +99,9 @@ class _AgentHandler(BaseHTTPRequestHandler):
 class AgentServer(ThreadingHTTPServer):
     allow_reuse_address = False
 
-    def __init__(self, hub: agents.AgentHub, token: str, *, log_requests=False):
+    def __init__(self, hub: agents.AgentHub, token: str, work_sessions: frozenset[str], *, log_requests=False):
         self.hub = hub
         self.token_digest = sha256(token.encode()).digest()
+        self.work_sessions = work_sessions
         self.log_requests = log_requests
         super().__init__(("127.0.0.1", 0), _AgentHandler)

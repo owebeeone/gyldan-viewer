@@ -31,65 +31,62 @@ default. Use `--port` to pick a port.
 | `--actor NAME` | The name recorded with saved changes (default `gyldan-viewer`) |
 | `--no-watch` | Skip live Concepts and workspace updates |
 | `--no-agents` | Do not serve agent context waits |
+| `--database-mcp` | Serve the opened database through a local MCP endpoint |
 | `--keep-run-directory` | Keep the run's logs and keys after exit, and print where they are |
+
+## Database MCP
+
+Start the embedded viewer with database tools enabled.
+
+```sh
+gyldan-viewer --catalog PATH --database-mcp
+```
+
+Use the printed MCP address in a local Streamable HTTP client. The separate
+credential file printed at startup contains `url` and `token`. Use that token
+as the HTTP bearer credential. The launcher creates a fresh endpoint for each
+run and removes the credential file on shutdown.
+
+The MCP tools and browser use the same open database. Database tools work at
+the Gyldan record level and can reach handles outside the viewer's mounted
+project. Use `--read-only` to allow inspection and queries while refusing
+transactions. Direct transactions use native schema validation. Use the viewer's
+workflow controls when an edit needs application-level bookkeeping.
+
+| Tool | Arguments and result |
+| --- | --- |
+| `list_handles` | List native handles, their parent IDs and versions, and the mounted handle ID. |
+| `describe_schema` | Read effective concepts and fields on a `handle_id`. Pass `concept` for one concept. |
+| `query_records` | Read records of a `concept` on a `handle_id`. Optional `where` filters, `fields`, `order`, `after`, and `limit` control the result. Continue with the returned `next_after`. |
+| `get_record` | Read a `record_id` and its revision on a `handle_id`. |
+| `transact` | Submit an atomic `operations` array on one `handle_id`. A `create` has a `concept` and `fields`. An `update` has a `record_id`, `fields`, and `expected_revision` from a read. Returns IDs and revisions after commit. |
+
+Reference values use `{"$ref":"RECORD_ID"}`. Exact large integers use
+`{"$bigint":"INTEGER"}`. Re-read a record after a revision conflict to decide
+whether the intended update still applies. After a lost or ambiguous commit
+response, inspect the database before submitting the transaction again.
 
 ## Serve agents
 
 A viewer that can write also serves coding agents. Each agent works in a Gyld
 session, and the viewer sends it the session's lens context whenever a commit
-changes it. The viewer's worker is the project's one writer, so agents and the
-browser share it.
-
-At startup the viewer writes an endpoint file and prints its path after
-`Agents:`. The file holds the address and a new agent token, and is removed
-at exit. Its name comes from the catalog path, so `gyld-agent` finds it from
-`--catalog`. On Windows it is under `%LOCALAPPDATA%\gyld\agents`, elsewhere
-under `$XDG_STATE_HOME/gyld/agents` or `~/.local/state/gyld/agents`.
-
-Bind the agent's working directory to its session once:
+changes it. An idle Claude Code agent wakes up to read the change.
 
 ```sh
-gyld-agent bind --catalog /path/to/catalog --session "Session name" --dir /path/to/checkout
+gyld-agent bind --catalog PATH --session "Session name" --dir /path/to/checkout
 ```
 
-`--session` takes the session's UUID or its name. A name must match exactly
-one session in the project; add `--folder FOLDER_UUID` to look it up among the
-sessions filed in one Gyld folder. `bind` saves the session's UUID and the
-catalog in `.gyld/agent.json` in that directory, with a `.gitignore` that keeps
-the folder out of commits. Bind each checkout or worktree that an agent works
-in, since two agents in one directory would share a session.
-
-`gyld-agent wait` then waits for the session's next delivery. Without
-`--session` it uses the binding at or above the `cwd` in the hook input, so
-the same hook works in every bound directory. Run it as a Claude Code
-`asyncRewake` hook on `Stop`, so the agent wakes when its context changes:
+Then add a `Stop` hook to that directory's `.claude/settings.local.json`:
 
 ```json
 {"hooks": {"Stop": [{"hooks": [{"type": "command", "async": true, "asyncRewake": true,
   "timeout": 600, "command": "gyld-agent wait --timeout 540"}]}]}}
 ```
 
-`--catalog` and `--session` override the binding, for example
-`gyld-agent wait --catalog /path/to/catalog --session SESSION_UUID`.
-
-The wait exits with code 2 and writes the delivery to stderr, which wakes the
-agent. It also exits with code 2 when it gives up after `--timeout` seconds, so
-the wait re-arms when that turn ends. Keep `--timeout` below the hook timeout,
-because a hook that the harness stops cannot re-arm.
-
-Each delivery carries a nonce. The next wait reads the agent's transcript from
-the hook input and acknowledges the delivery only if the model saw it. Until
-then the viewer offers the same delivery again, and after two misses it sends
-the full context. After four misses the wait reports the problem and stops.
-`--no-confirm` acknowledges a delivery as soon as it is printed, for use
-without a transcript. A newer wait for the same session ends the older one
-with exit code 0. A session the viewer cannot serve, a name it cannot find,
-and a directory with no binding are each reported once, then the wait stays
-quiet. `gyld-agent ack --sequence N` acknowledges a delivery by
-hand.
-
-Any program that can read the endpoint file can wait on any session in the
-project.
+See [docs/agents.md](docs/agents.md) for sessions, lenses, what the agent
+receives and how waits behave, and
+[dev-docs/AGENT_CONTEXT_DESIGN.md](dev-docs/AGENT_CONTEXT_DESIGN.md) for the
+design.
 
 ## How it works
 

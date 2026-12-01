@@ -481,6 +481,9 @@ def _parser() -> argparse.ArgumentParser:
     codex.add_argument("--codex-bin", default="codex", help="the Codex CLI executable")
     codex.add_argument("--model", help="override the default Codex model")
     codex.add_argument("--turn-timeout", type=int, default=180, help="maximum seconds to wait for a Codex confirmation")
+    codex.add_argument("--work", action="store_true", help="enable task execution for this session")
+    codex.add_argument("--task", type=_folder, help="execute just this task UUID, then exit; requires --work")
+    codex.add_argument("--task-note", help="have Codex save this exact follow-up note on a task the session completed")
     return parser
 
 
@@ -500,6 +503,10 @@ def main(argv=None) -> int:
     if args.command == "codex":
         if args.turn_timeout < 1:
             parser.error("--turn-timeout must be positive")
+        if args.task and not args.work:
+            parser.error("--task requires --work")
+        if args.task_note is not None and (not args.work or not args.task or not args.task_note.strip() or len(args.task_note) > 1000):
+            parser.error("--task-note requires --work and --task, and must contain 1 to 1000 characters")
         from gyldan_viewer.codex_bridge import run
         return run(args)
     return ack(args)
